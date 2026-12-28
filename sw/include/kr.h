@@ -44,9 +44,11 @@ static inline uint32_t kr_ballot(int p) {
 #define KR_FRAG_VALID   0x40000000u   /* a lane recebeu um pixel de um quad  */
 #define KR_FRAG_COVERED 0x20000000u   /* escrever o pixel (zere para descartar) */
 #define KR_FRAG_OWNED   0x10000000u   /* a lane é dona do pixel (não alterar)   */
-#define KR_FRAG_X(f)    ((f) & 0x3FFF)
-#define KR_FRAG_Y(f)    (((f) >> 14) & 0x3FFF)
-/* Todo fragmento recebido deve passar por kr_rop/kr_rop_z/kr_discard. */
+#define KR_FRAG_X(f)    ((f) & 0x1FFF)          /* render targets de até 8192 x 8192 */
+#define KR_FRAG_Y(f)    (((f) >> 13) & 0x1FFF)  /* [27:26]: senha do pixel (não alterar) */
+/* Compile com -freorder-blocks-algorithm=simple: se o compilador duplicar o KR.FRAG, as lanes de um
+ * quad podem esperar em PCs diferentes (funciona, mas perde ciclos até reconvergir).
+ * Todo fragmento recebido deve passar por kr_rop/kr_rop_z/kr_discard. */
 
 static inline uint32_t kr_frag(void) {
     uint32_t r; __asm__ volatile(".insn r 0x0B, 0, 3, %0, x0, x0" : "=r"(r) :: "memory"); return r;
@@ -77,6 +79,18 @@ static inline uint32_t kr_texl(float u, float v, const void *desc) {
     return r;
 }
 
+/* cores empacotadas RGBA8 */
+static inline uint32_t kr_pk8(float a, float b) {      /* {0, 0, unorm8(b), unorm8(a)} */
+    uint32_t r; __asm__(".insn r 0x0B, 0, 5, %0, %1, %2" : "=r"(r) : "f"(a), "f"(b)); return r;
+}
+static inline uint32_t kr_pk8h(float a, float b) {     /* {unorm8(b), unorm8(a), 0, 0} */
+    uint32_t r; __asm__(".insn r 0x0B, 0, 6, %0, %1, %2" : "=r"(r) : "f"(a), "f"(b)); return r;
+}
+#define kr_up8(c, i) ({ float __f; __asm__(".insn r 0x0B, 0, 7, %0, %1, x" #i : "=f"(__f) : "r"(c)); __f; }) /* byte i / 255 */
+static inline uint32_t kr_mul8(uint32_t a, uint32_t b) { /* produto por canal */
+    uint32_t r; __asm__(".insn r 0x0B, 0, 8, %0, %1, %2" : "=r"(r) : "r"(a), "r"(b)); return r;
+}
+
 #define KR_KERNEL void kr_main(void)
 
 #else
@@ -91,6 +105,22 @@ static inline uint32_t kr_tid(void)   { return kr_host_gtid; }
 static inline uint32_t kr_gsize(void) { return kr_host_nthreads; }
 static inline uint32_t kr_group(void) { return 0; }
 static inline void     kr_barrier(void) {}
+static inline uint32_t kr_u8(float f) {
+    if (!(f > 0.0f)) return 0;
+    if (f >= 1.0f) return 255;
+    return (uint32_t)((double)f * 255.0 + 0.5);
+}
+static inline uint32_t kr_pk8(float a, float b)  { return kr_u8(a) | (kr_u8(b) << 8); }
+static inline uint32_t kr_pk8h(float a, float b) { return (kr_u8(a) << 16) | (kr_u8(b) << 24); }
+#define kr_up8(c, i) ((float)((double)(((c) >> (8 * (i))) & 255) / 255.0))
+static inline uint32_t kr_mul8(uint32_t a, uint32_t b) {
+    uint32_t o = 0;
+    for (int i = 0; i < 32; i += 8) {
+        uint32_t p = ((a >> i) & 255) * ((b >> i) & 255) + 128;
+        o |= ((p + (p >> 8)) >> 8) << i;
+    }
+    return o;
+}
 #define KR_KERNEL void kr_main(void)
 #endif
 

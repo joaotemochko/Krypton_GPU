@@ -1,6 +1,6 @@
 /*
  * krypton_hw.h — interface de hardware da GPU Krypton para o driver (CPU RISC-V
- * Nebula) e estruturas compartilhadas com os shaders.
+ * Nebula ou Supernova) e estruturas compartilhadas com os shaders.
  */
 #ifndef KRYPTON_HW_H
 #define KRYPTON_HW_H
@@ -45,6 +45,7 @@ enum kr_perf {
 #define KR_CMD_FENCE     0x03   /* addr, value; flag KR_FENCE_IRQ                         */
 #define KR_CMD_CACHE     0x04   /* KR_CACHE_*                                             */
 #define KR_FENCE_IRQ     (1u << 8)
+#define KR_DISPATCH_ASYNC (1u << 8)  /* o próximo DISPATCH não espera este (sem dependência entre eles) */
 #define KR_CACHE_FLUSH_L2 (1u << 8)
 #define KR_CACHE_INVAL_L2 (1u << 9)
 #define KR_CACHE_INVAL_L1 (1u << 10)
@@ -72,14 +73,18 @@ typedef struct { uint32_t w[8]; } kr_cmd_t;
 enum { KR_BF_ZERO, KR_BF_ONE, KR_BF_SRC_COLOR, KR_BF_INV_SRC_COLOR, KR_BF_SRC_ALPHA,
        KR_BF_INV_SRC_ALPHA, KR_BF_DST_COLOR, KR_BF_INV_DST_COLOR, KR_BF_DST_ALPHA, KR_BF_INV_DST_ALPHA };
 #define KR_TRI_CULLED     (1u << 16)
+/* o recorte gerou mais n triângulos (0..7): registros user[1] .. user[1]+n-1, desenhados
+ * logo depois deste (a ordem das primitivas é mantida). Só vale nos registros [0, tri_count) */
+#define KR_TRI_CHAIN(n)   ((uint32_t)(n) << 17)
+#define KR_TRI_NCHAIN(s)  (((s) >> 17) & 7)
 
 /* registro de triângulo (64 B), produzido pelo estágio de setup */
 typedef struct {
     int32_t  x0, y0, x1, y1, x2, y2;   /* ponto fixo 24.8 */
     float    z0, z1, z2;
     float    inv_area;                 /* 1 / ((x1-x0)*(y2-y0) - (y1-y0)*(x2-x0)) */
-    uint32_t state;                    /* [15:0] ROP, [16] descartado */
-    uint32_t user[5];                  /* livre para o shader */
+    uint32_t state;                    /* [15:0] ROP, [16] descartado, [19:17] encadeados */
+    uint32_t user[5];                  /* livre para o shader (user[1] só se encadeado) */
 } kr_tri_t;
 
 /* render target (64 B) */
@@ -95,7 +100,15 @@ typedef struct {
     uint32_t pad[7];
 } kr_rt_t;
 
-/* textura (64 B), RGBA8, níveis de mipmap empacotados */
+/* textura (64 B), níveis de mipmap empacotados */
+#define KR_TEX_RGBA8      0          /* linhas consecutivas (ex.: render target)              */
+#define KR_TEX_RGBA8_TILED 1         /* blocos 4x4 de 64 B: preferível para amostragem        */
+#define KR_TEX_RGB565     2
+#define KR_TEX_L8         3          /* (l, l, l, 1) */
+#define KR_TEX_A8         4          /* (1, 1, 1, a) */
+#define KR_TEX_BC1        5          /* 4 bits/texel */
+#define KR_TEX_BC3        6          /* 8 bits/texel */
+#define KR_TEX_FMT(f)     ((uint32_t)(f) << 19)
 #define KR_WRAP_REPEAT 0
 #define KR_WRAP_CLAMP  1
 #define KR_WRAP_MIRROR 2

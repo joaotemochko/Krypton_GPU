@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
                 if (!q[p].empty() && r.t < q[p].back().t) r.t = q[p].back().t;
                 bool we = (d->m_we >> p) & 1, amo = (d->m_amo >> p) & 1;
                 if (amo) {
-                    uint32_t old = mem.amo(addr, (d->m_amo_op >> (4 * p)) & 15, d->m_wdata[p * 16]);
+                    uint32_t old = mem.amo(addr, (d->m_amo_op >> (4 * p)) & 15, d->m_wdata[p * 16], d->m_wdata[p * 16 + 1] & 0xFFFF);
                     memcpy(r.data, &old, 4);
                 } else if (we) {
                     uint8_t buf[64];

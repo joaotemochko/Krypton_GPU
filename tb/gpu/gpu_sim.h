@@ -2,6 +2,9 @@
 #pragma once
 #include "Vkrypton_gpu.h"
 #include "verilated.h"
+#ifdef KR_SAIF
+#include "verilated_saif_c.h"
+#endif
 #include "../common/kr_mem.h"
 #include "axi_slave.h"
 #include "krypton_hw.h"
@@ -23,6 +26,10 @@ struct GpuSim {
     SparseMem mem;
     AxiSlave<AXI_DW / 8> axi;
     uint64_t cyc = 0;
+#ifdef KR_SAIF
+    VerilatedSaifC saif;
+    uint64_t saif0 = 1000, saif1 = 11000;
+#endif
     // CPU -> AXI-Lite
     int lw_state = 0; uint32_t lw_addr = 0, lw_data = 0;
     // driver
@@ -39,6 +46,12 @@ struct GpuSim {
     GpuSim() : axi(mem) {
         d = new Vkrypton_gpu;
         d->clk = 0; d->rst_n = 0;
+#ifdef KR_SAIF
+        // atividade para a estimativa de consumo: KR_SAIF_WIN=início,fim (ciclos)
+        if (getenv("KR_SAIF_WIN")) sscanf(getenv("KR_SAIF_WIN"), "%lu,%lu", &saif0, &saif1);
+        Verilated::traceEverOn(true);
+        d->trace(&saif, 99);
+#endif
         idle_inputs();
         d->eval();
         for (int i = 0; i < 4; i++) tick();
@@ -56,6 +69,14 @@ struct GpuSim {
     // Um ciclo de clock com o modelo AXI
     // ------------------------------------------------------------------
     void tick() {
+#ifdef KR_SAIF
+        if (cyc == saif0) saif.open(getenv("KR_SAIF_FILE") ? getenv("KR_SAIF_FILE") : "krypton.saif");
+        if (cyc == saif1) { saif.close(); fprintf(stderr, "SAIF: ciclos %lu a %lu\n", saif0, saif1); }
+        const bool st = cyc >= saif0 && cyc < saif1;
+        #define KR_SAIF_DUMP(t) if (st) saif.dump(t)
+#else
+        #define KR_SAIF_DUMP(t)
+#endif
         const int BEAT = AXI_DW / 8;
         // entradas do escravo AXI
         d->m_axi_arready = axi.coin(axi.ready_pct);
@@ -84,6 +105,7 @@ struct GpuSim {
         // AXI-Lite (CPU)
         d->clk = 0;
         d->eval();
+        KR_SAIF_DUMP((cyc - saif0) * 10);
 
         // handshakes amostrados antes da borda
         bool ar = d->m_axi_arvalid && d->m_axi_arready;
@@ -104,6 +126,7 @@ struct GpuSim {
 
         d->clk = 1;
         d->eval();
+        KR_SAIF_DUMP((cyc - saif0) * 10 + 5);
         cyc++;
         static const uint64_t max_cyc = getenv("KR_MAX_CYCLES") ? strtoull(getenv("KR_MAX_CYCLES"), 0, 0) : 0;
         if (max_cyc && cyc >= max_cyc) { fprintf(stderr, "KR_MAX_CYCLES atingido\n"); exit(0); }
@@ -251,8 +274,8 @@ struct GpuSim {
         wptr = (wptr + 32) & (rb_size - 1);
         reg_wr(KR_REG_RB_WPTR, wptr);
     }
-    void dispatch(uint32_t pc, uint32_t args, uint32_t groups, uint32_t gsize) {
-        kr_cmd_t c{}; c.w[0] = KR_CMD_DISPATCH; c.w[1] = pc; c.w[2] = args; c.w[3] = groups; c.w[4] = gsize;
+    void dispatch(uint32_t pc, uint32_t args, uint32_t groups, uint32_t gsize, bool async = false) {
+        kr_cmd_t c{}; c.w[0] = KR_CMD_DISPATCH | (async ? KR_DISPATCH_ASYNC : 0); c.w[1] = pc; c.w[2] = args; c.w[3] = groups; c.w[4] = gsize;
         submit(c);
     }
     void draw(uint32_t tris, uint32_t ntris, uint32_t rt, uint32_t fs_pc, uint32_t fs_args,

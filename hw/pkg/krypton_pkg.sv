@@ -20,12 +20,14 @@ package krypton_pkg;
 
     typedef enum logic [3:0] {
         AMO_SWAP = 4'd0, AMO_ADD = 4'd1, AMO_XOR = 4'd2, AMO_AND = 4'd3, AMO_OR = 4'd4,
-        AMO_MIN  = 4'd5, AMO_MAX = 4'd6, AMO_MINU = 4'd7, AMO_MAXU = 4'd8
+        AMO_MIN  = 4'd5, AMO_MAX = 4'd6, AMO_MINU = 4'd7, AMO_MAXU = 4'd8,
+        AMO_LR   = 4'd9, AMO_SC  = 4'd10
     } amo_op_t;
 
     typedef struct packed {
         logic             we;      // escrita (wdata/wmask)
-        logic             amo;     // atômica de 32 bits (addr = palavra, wdata[31:0] = operando)
+        logic             amo;     // atômica de 32 bits (addr = palavra, wdata[31:0] = operando,
+                                   //   wdata[47:32] = id da thread, usado por LR/SC)
         amo_op_t          amo_op;
         logic [31:0]      addr;    // endereço de byte; linha para leituras/escritas
         logic [511:0]     wdata;
@@ -125,8 +127,12 @@ package krypton_pkg;
     //     2 KR.BALLOT rd, rs1    rd = máscara das threads com rs1 != 0
     //     3 KR.FRAG   rd         obtém fragmentos do rasterizador
     //                            rd: [31] fim, [30] válido, [29] cobre (escrever),
-    //                                [28] dono do pixel, [27:14] y, [13:0] x
+    //                                [28] dono do pixel, [27:26] senha, [25:13] y, [12:0] x
     //     4 KR.ROP    rs1, rs2   escreve fragmento (rs1 = valor do KR.FRAG, rs2 = cor RGBA8)
+    //     5 KR.PK8  rd, fs1, fs2 rd = {0, 0, unorm8(fs2), unorm8(fs1)}
+    //     6 KR.PK8H rd, fs1, fs2 idem na metade alta do registrador
+    //     7 KR.UP8  fd, rs1, #i  fd = byte i de rs1 / 255
+    //     8 KR.MUL8 rd, rs1, rs2 produto por canal de duas cores RGBA8 (unorm)
     //   custom-1 (0x2B), tipo R4, funct3:
     //     0 KR.TEX rd, rs1=u, rs2=v, rs3=descritor   LOD automático (quad)
     //     1 KR.TEXL rd, rs1=u, rs2=v, rs3=descritor  nível 0
@@ -151,14 +157,16 @@ package krypton_pkg;
                            ALU_BLTU = 5'd22, ALU_BGEU = 5'd23;
     // MUL/DIV
     localparam logic [4:0] MD_MUL = 5'd0, MD_MULH = 5'd1, MD_MULHSU = 5'd2, MD_MULHU = 5'd3,
-                           MD_DIV = 5'd4, MD_DIVU = 5'd5, MD_REM = 5'd6, MD_REMU = 5'd7;
+                           MD_DIV = 5'd4, MD_DIVU = 5'd5, MD_REM = 5'd6, MD_REMU = 5'd7,
+                           MD_MUL8 = 5'd8;
     // FPU
     localparam logic [4:0] FP_ADD = 5'd0, FP_SUB = 5'd1, FP_MUL = 5'd2, FP_MADD = 5'd3,
                            FP_MSUB = 5'd4, FP_NMSUB = 5'd5, FP_NMADD = 5'd6, FP_SGNJ = 5'd7,
                            FP_SGNJN = 5'd8, FP_SGNJX = 5'd9, FP_MIN = 5'd10, FP_MAX = 5'd11,
                            FP_CVTWS = 5'd12, FP_CVTWUS = 5'd13, FP_MVXW = 5'd14, FP_EQ = 5'd15,
                            FP_LT = 5'd16, FP_LE = 5'd17, FP_CLASS = 5'd18, FP_CVTSW = 5'd19,
-                           FP_CVTSWU = 5'd20, FP_MVWX = 5'd21, FP_DIV = 5'd22, FP_SQRT = 5'd23;
+                           FP_CVTSWU = 5'd20, FP_MVWX = 5'd21, FP_DIV = 5'd22, FP_SQRT = 5'd23,
+                           FP_PK8 = 5'd24, FP_PK8H = 5'd25, FP_UP8 = 5'd26;
     // LSU: op = {amo, store, unsigned, size[1:0]}
     localparam logic [4:0] LSU_FENCE = 5'b11111;
     // SFU
@@ -274,10 +282,12 @@ package krypton_pkg;
                 if (opc == 7'h27) begin d.rs2 = fr(rs2); if (f3 != 3'd2) d.illegal = 1; end
                 else if (f3 > 3'd2) d.illegal = 1;
             end
-            7'h2F: begin // AMO (apenas .W; LR/SC não suportados)
+            7'h2F: begin // AMO e LR/SC (apenas .W)
                 d.fu = FU_LSU; d.use_rs1 = 1; d.use_rs2 = 1; d.wb = 1;
                 d.op = 5'b10010;
                 case (ins[31:27])
+                    5'h02: begin d.amo_op = AMO_LR; d.use_rs2 = 0; if (rs2 != 0) d.illegal = 1; end
+                    5'h03: d.amo_op = AMO_SC;
                     5'h01: d.amo_op = AMO_SWAP;
                     5'h00: d.amo_op = AMO_ADD;
                     5'h04: d.amo_op = AMO_XOR;
@@ -305,7 +315,8 @@ package krypton_pkg;
                     default: d.illegal = 1; // ECALL/EBREAK/xRET
                 endcase
                 // CSRRS/CSRRC com rs1 = x0 (ou imediato 0) só leem: não precisam travar o warp
-                if (f3[1:0] != 2'd1 && rs1 == 5'd0) d.ctrl = 0;
+                // (fflags/fcsr esperam as operações de FP anteriores e travam o warp)
+                if (f3[1:0] != 2'd1 && rs1 == 5'd0 && ins[31:20] != CSR_FFLAGS && ins[31:20] != CSR_FCSR) d.ctrl = 0;
             end
             7'h43, 7'h47, 7'h4B, 7'h4F: begin // FMADD/FMSUB/FNMSUB/FNMADD
                 d.fu = FU_FPU; d.rd = fr(rd); d.rs1 = fr(rs1); d.rs2 = fr(rs2); d.rs3 = fr(rs3);
@@ -356,6 +367,11 @@ package krypton_pkg;
                     7'd2: begin d.op = SFU_BALLOT; d.use_rs1 = 1; d.wb = 1; end
                     7'd3: begin d.op = SFU_FRAG; d.wb = 1; d.ctrl = 1; end
                     7'd4: begin d.op = SFU_ROP; d.use_rs1 = 1; d.use_rs2 = 1; end
+                    7'd5, 7'd6: begin d.fu = FU_FPU; d.op = f7[0] ? FP_PK8 : FP_PK8H; d.wb = 1;
+                                      d.rs1 = fr(rs1); d.rs2 = fr(rs2); d.use_rs1 = 1; d.use_rs2 = 1; end
+                    7'd7: begin d.fu = FU_FPU; d.op = FP_UP8; d.wb = 1; d.rd = fr(rd); d.use_rs1 = 1;
+                                d.use_imm = 1; d.imm = {30'b0, rs2[1:0]}; end
+                    7'd8: begin d.fu = FU_MUL; d.op = MD_MUL8; d.wb = 1; d.use_rs1 = 1; d.use_rs2 = 1; end
                     default: d.illegal = 1;
                 endcase
                 if (f3 != 0) d.illegal = 1;

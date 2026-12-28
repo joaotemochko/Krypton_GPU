@@ -181,16 +181,19 @@ module krypton_axi_mem
     // =====================================================================
     // R: montagem por ID
     // =====================================================================
-    logic [511:0]   asm_d [2**TIDW];
     logic [BTW-1:0] asm_b [2**TIDW];
     logic           asm_e [2**TIDW];
     logic           ro_v;            // linha completa aguardando o cliente
     logic [TIDW-1:0] ro_tid;
-    logic [511:0]   ro_d;
+    logic [511:0]   ro_d;            // SRAM: lida junto com a última batida, fica estável até a próxima
     logic           ro_e;
 
     assign m_axi_rready = !ro_v;
     wire [TIDW-1:0] r_tid = m_axi_rid[TIDW-1:0];
+    wire            r_go  = m_axi_rvalid && m_axi_rready;
+    krypton_ram_1r1w #(.DEPTH(2**TIDW), .W(512), .WE_W(DW)) u_asm (
+        .clk(clk), .re(r_go && m_axi_rlast), .ra(r_tid), .rd(ro_d),
+        .we(r_go ? BEATS'(1) << asm_b[r_tid] : '0), .wa(r_tid), .wd({BEATS{m_axi_rdata}}));
     wire [CW-1:0]   ro_cli = ro_tid[TIDW-1 -: CW];
 
     always_comb begin
@@ -208,18 +211,13 @@ module krypton_axi_mem
             for (int i = 0; i < 2**TIDW; i++) begin asm_b[i] <= '0; asm_e[i] <= 1'b0; end
         end else begin
             if (ro_v && rsp_ready[ro_cli]) ro_v <= 1'b0;
-            if (m_axi_rvalid && m_axi_rready) begin
-                logic [511:0] d;
-                d = asm_d[r_tid];
-                d[int'(asm_b[r_tid]) * DW +: DW] = m_axi_rdata;
-                asm_d[r_tid] <= d;
+            if (r_go) begin
                 if (m_axi_rresp[1]) r_err <= 1'b1;
                 if (m_axi_rlast) begin
                     asm_b[r_tid] <= '0;
                     asm_e[r_tid] <= 1'b0;
                     ro_v   <= 1'b1;
                     ro_tid <= r_tid;
-                    ro_d   <= d;
                     ro_e   <= asm_e[r_tid] | m_axi_rresp[1];
                 end else begin
                     asm_b[r_tid] <= asm_b[r_tid] + 1'b1;

@@ -1,0 +1,38 @@
+--- a/rtl/fpu/supernova_fpu.sv	2026-12-28 18:04:47.179261302 -0300
++++ b/rtl/fpu/supernova_fpu.sv	2026-12-28 18:04:47.188927307 -0300
+@@ -519,7 +519,7 @@
+     logic [117:0] rem;        // resto
+     logic [52:0]  divisor;
+     logic [113:0] sq_rad;     // radicando restante (sqrt)
+-    logic         l_sign, l_dbl;
++    logic         l_sign, l_dbl, l_div;   // l_div: 'op' só vale no ciclo de 'start'
+     logic [2:0]   l_rm;
+     int           l_exp;
+ 
+@@ -531,7 +531,7 @@
+         if (!rst_n) begin
+             state <= P_IDLE; wait_cnt <= '0; res_q <= '0; fl_q <= '0;
+             iter <= '0; q <= '0; rem <= '0; divisor <= '0; sq_rad <= '0;
+-            l_sign <= 0; l_dbl <= 0; l_rm <= 0; l_exp <= 0;
++            l_sign <= 0; l_dbl <= 0; l_div <= 0; l_rm <= 0; l_exp <= 0;
+         end else if (kill) begin
+             state <= P_IDLE;
+         end else if (start || state != P_IDLE) begin
+@@ -540,7 +540,7 @@
+                     unp_t ua, ub;
+                     ua = unpack(a, dbl);
+                     ub = unpack(b, dbl);
+-                    l_dbl <= dbl; l_rm <= rm;
++                    l_dbl <= dbl; l_rm <= rm; l_div <= (op == FOP_DIV);
+                     if (!is_long) begin
+                         logic [68:0] sr;
+                         sr = compute_simple(op, dbl, src_dbl, int_sz, rm, a, b, c);
+@@ -644,7 +644,7 @@
+                     m = 0;
+                     for (int i = 57; i >= 0; i--) if (q[i]) begin m = i; break; end
+                     sig = 64'(q) << (63 - m);
+-                    if (op == FOP_DIV)
++                    if (l_div)
+                         // q tem 56 bits: q = floor(ma/mb * 2^55); bit m tem expoente l_exp + m - 55
+                         t = round_pack(l_sign, l_exp + m - 55, sig, rem != 0, l_dbl, l_rm);
+                     else

@@ -38,6 +38,9 @@ gpu:
 compute: gpu
 	$(MAKE) -C tb/gpu compute $(CFG)
 
+compute_simt: gpu
+	$(MAKE) -C tb/gpu compute_simt $(CFG)
+
 render: gpu
 	$(SIM) render $(K) build/render 192 128 2
 

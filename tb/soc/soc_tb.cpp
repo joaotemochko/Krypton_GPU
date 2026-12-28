@@ -1,10 +1,11 @@
-// Co-simulação do Alchemist RV SoC: cluster Nebula (RV64) + GPU Krypton.
-//   - RAM, UART, CLINT e finisher: modelo de SoC do Nebula (soc_model.h);
+// Co-simulação do Alchemist RV SoC: cluster RV64 (Nebula ou Supernova) + GPU Krypton.
+//   - RAM, UART, CLINT e finisher: modelo de SoC do repositório da CPU (soc_model.h);
 //   - janela 0x1100_0000..+4K: registradores da GPU (convertido para AXI4-Lite);
 //   - mestre AXI4 da GPU acessa a mesma RAM;
 //   - IRQ da GPU -> interrupção externa de máquina do hart 0.
 //
-//   Valchemist_soc_top programa_cpu.elf --gpu=kernel.elf[@va] ...
+//   Valchemist_soc_top programa_cpu.elf --gpu=kernel.elf ... [--dump=arquivo]
+//   --dump grava a memória da GPU (VA 0x01000000, 48 MB) no fim, para `Vkrypton_gpu memcheck`
 #include "Valchemist_soc_top.h"
 #include "verilated.h"
 #include "soc_model.h"
@@ -43,12 +44,13 @@ static bool load_gpu_elf(const char *path, Soc &soc) {
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    std::string elf;
+    std::string elf, dump;
     std::vector<std::string> gpu_elfs;
     uint64_t max_cycles = 50000000;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a.rfind("--gpu=", 0) == 0) gpu_elfs.push_back(a.substr(6));
+        else if (a.rfind("--dump=", 0) == 0) dump = a.substr(7);
         else if (a.rfind("--max-cycles=", 0) == 0) max_cycles = strtoull(a.c_str() + 13, 0, 0);
         else if (a[0] != '+' && a[0] != '-') elf = a;
     }
@@ -225,6 +227,11 @@ int main(int argc, char **argv) {
         if (g_b) gb.pop_front();
 
         if (soc.finished) break;
+    }
+    if (!dump.empty()) {
+        FILE *f = fopen(dump.c_str(), "wb");
+        if (!f || fwrite(soc.ptr(GPU_SHM + 0x01000000), 1, 48u << 20, f) != 48u << 20) { fprintf(stderr, "falha ao gravar %s\n", dump.c_str()); return 6; }
+        fclose(f);
     }
     int ret = soc.finished ? soc.exit_code : 5;
     if (!soc.finished) fprintf(stderr, "[soc] limite de ciclos\n");

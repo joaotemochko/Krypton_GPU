@@ -6,6 +6,8 @@
  * @brief Banco do cache L2 compartilhado (write-back, write-allocate, não-bloqueante).
  *
  *  - Uma operação por ciclo: instalação de preenchimento > flush > replay > nova requisição.
+ *  - Dois estágios: E1 consulta as etiquetas e decide; E2 usa os dados (SRAM síncrona, no
+ *    máximo uma leitura e uma escrita por operação) e entrega resposta e write-back.
  *  - Faltas alocam um MSHR (um por requisição). Só a primeira falta de uma linha
  *    pede o preenchimento; as demais esperam. Quando a linha chega, todas as
  *    entradas dela ficam prontas e são re-executadas da mais antiga para a mais
@@ -13,7 +15,11 @@
  *  - Uma requisição nova que encontra MSHR válido da mesma linha entra na fila
  *    mesmo que a linha esteja presente (não ultrapassa as mais antigas).
  *  - Escrita de linha inteira em falta aloca sem buscar a linha da memória.
- *  - AMOs de 32 bits são executadas aqui.
+ *  - AMOs de 32 bits são executadas aqui, inclusive LR/SC: uma tabela de NRES
+ *    reservas (palavra, thread); qualquer escrita na linha cancela a reserva.
+ *    Um LR nunca despeja a reserva de outra thread (sem vaga, o SC dele apenas
+ *    falha): a dona sempre chega ao SC, logo há progresso com qualquer número de
+ *    threads. Reservas abandonadas expiram em 4 a 8 mil ciclos.
  *  - Fila de write-back: um preenchimento não é pedido enquanto a mesma linha
  *    estiver sendo escrita na memória (evita ler dado velho).
  *  - flush: grava todas as linhas sujas; com 'inval' também invalida.
@@ -77,8 +83,7 @@ module krypton_l2_bank
     // ---------------------------------------------------------------------
     // Arrays
     // ---------------------------------------------------------------------
-    logic [511:0]      data_a  [SETS][WAYS];
-    logic [TG_W-1:0]   tag_a   [SETS][WAYS];
+    logic [WAYS-1:0][TG_W-1:0] tags;     // etiquetas do conjunto da operação do ciclo
     logic [WAYS-1:0]   val_a   [SETS];
     logic [WAYS-1:0]   dirty_a [SETS];
     logic [WAY_W-1:0]  rr_a    [SETS];
@@ -99,7 +104,7 @@ module krypton_l2_bank
     // ---------------------------------------------------------------------
     logic [NMSHR-1:0]        m_v, m_rdy, m_need, m_out;
     logic [25:0]             m_line [NMSHR];
-    mreq_t                   m_req  [NMSHR];
+    mreq_t                   m_rq;                  // requisição do MSHR em replay
     logic [PORT_W-1:0]       m_port [NMSHR];
     logic [NMSHR-1:0]        m_older [NMSHR];   // m_older[i][j]: i é mais antiga que j
 
@@ -136,8 +141,20 @@ module krypton_l2_bank
     // ---------------------------------------------------------------------
     // Seleção da operação do ciclo
     // ---------------------------------------------------------------------
-    wire rq_space = (rq_n < 3'd3);       // folga para a resposta deste ciclo
-    wire wq_space = (wq_n < (WBQ_W+1)'(NWB - 1));
+    // E2: operação em andamento nos dados (nunca para: E1 reserva o espaço nas filas)
+    logic                    e2_wr, e2_amo, e2_rsp, e2_word, e2_wb;
+    logic [63:0]             e2_mask;
+    logic [511:0]            e2_data;
+    logic [IDX_W+WAY_W-1:0]  e2_a;
+    amo_op_t                 e2_aop;
+    logic [3:0]              e2_wsel;
+    logic                    e2_zero, e2_one;      // resposta constante (SC)
+    logic [TAG_W-1:0]        e2_tag;
+    logic [PORT_W-1:0]       e2_port;
+    logic [31:0]             e2_wba;
+    logic [511:0]            dq;                   // linha lida
+    wire rq_space = (rq_n + 3'(e2_rsp) < 3'd4);
+    wire wq_space = ((WBQ_W+2)'(wq_n) + (WBQ_W+2)'(e2_wb) < (WBQ_W+2)'(NWB));
 
     // entrada mais antiga pronta para replay
     logic             rp_v;
@@ -172,7 +189,6 @@ module krypton_l2_bank
     logic [IDX_W-1:0] fi_idx;
     logic [WAY_W-1:0] fi_way;
     logic             fi_dirty;
-    assign fl_line  = m_line[fb_id];
     assign fi_idx   = fl_line[BNK_W +: IDX_W];
     assign fi_way   = rr_a[fi_idx];
     assign fi_dirty = val_a[fi_idx][fi_way] && dirty_a[fi_idx][fi_way];
@@ -196,7 +212,7 @@ module krypton_l2_bank
     mreq_t            cr;
     logic [PORT_W-1:0] cp;
     always_comb begin
-        cr = (op == OP_REPLAY) ? m_req[rp_id] : in_q;
+        cr = (op == OP_REPLAY) ? m_rq : in_q;
         cp = (op == OP_REPLAY) ? m_port[rp_id] : in_p;
     end
     wire [IDX_W-1:0] c_idx = f_idx(cr.addr);
@@ -206,7 +222,7 @@ module krypton_l2_bank
     always_comb begin
         c_hit = 1'b0; c_way = '0;
         for (int w = 0; w < WAYS; w++)
-            if (val_a[c_idx][w] && tag_a[c_idx][w] == c_tag) begin c_hit = 1'b1; c_way = WAY_W'(w); end
+            if (val_a[c_idx][w] && tags[w] == c_tag) begin c_hit = 1'b1; c_way = WAY_W'(w); end
     end
     // conflito com MSHR da mesma linha (só para requisição nova)
     logic c_conf, c_fill_pend;
@@ -240,6 +256,58 @@ module krypton_l2_bank
     endfunction
 
     // ---------------------------------------------------------------------
+    // Dados: a leitura sai em E1 (linha do acerto, ou vítima suja) e a escrita em E2
+    // ---------------------------------------------------------------------
+    logic                    d_re;
+    logic [IDX_W+WAY_W-1:0]  d_ra;
+    logic [63:0]             d_we;
+    logic [511:0]            d_wd;
+    wire  [31:0]             e2_old = dq[e2_wsel*32 +: 32];
+    always_comb begin
+        d_re = 1'b0; d_ra = {c_idx, c_go_hit ? c_way : a_way};
+        case (op)
+            OP_FILL:  begin d_re = fi_dirty; d_ra = {fi_idx, fi_way}; end
+            OP_FLUSH: begin d_re = fs_dirty; d_ra = {fs_idx, fs_way}; end
+            OP_REPLAY, OP_NEW:
+                d_re = c_go_hit ? (cr.amo ? cr.amo_op != AMO_SC : !cr.we) : (c_alloc && a_dirty);
+            default: ;
+        endcase
+        d_we = e2_wr ? e2_mask : '0;
+        d_wd = e2_data;
+        if (e2_amo) d_wd = {16{amo_calc(e2_aop, e2_old, e2_data[31:0])}};
+    end
+    krypton_ram_1r1w #(.DEPTH(SETS * WAYS), .W(512), .WE_W(8)) u_data (
+        .clk(clk), .re(d_re), .ra(d_ra), .rd(dq), .we(d_we), .wa(e2_a), .wd(d_wd));
+
+    wire [IDX_W-1:0] tg_ix = (op == OP_FILL) ? fi_idx : (op == OP_FLUSH) ? fs_idx : c_idx;
+    wire             tg_new = (op == OP_REPLAY || op == OP_NEW) && c_alloc;
+    krypton_rf_1w #(.DEPTH(SETS), .W(WAYS * TG_W), .WE_W(TG_W)) u_tag (
+        .clk(clk), .we(op == OP_FILL ? WAYS'(1) << fi_way : tg_new ? WAYS'(1) << a_way : '0), .wa(tg_ix),
+        .wd({WAYS{op == OP_FILL ? fl_line[25 -: TG_W] : c_tag}}), .ra(tg_ix), .rd(tags));
+    krypton_rf_1w #(.DEPTH(NMSHR), .W($bits(mreq_t)), .WE_W($bits(mreq_t))) u_mshr (
+        .clk(clk), .we(op == OP_NEW && !c_go_hit && !c_alloc), .wa(fr_id), .wd(in_q), .ra(rp_id), .rd(m_rq));
+
+    // reservas de LR/SC
+    localparam int NRES = 8;
+    logic [NRES-1:0]         rs_v;
+    logic [29:0]             rs_a [NRES];
+    logic [15:0]             rs_h [NRES];
+    logic [NRES-1:0]         rs_old;
+    logic [11:0]             rs_tmr;
+    logic                    sc_ok, lr_ok;
+    logic [$clog2(NRES)-1:0] lr_id;
+    always_comb begin
+        sc_ok = 1'b0;
+        for (int i = 0; i < NRES; i++)
+            if (rs_v[i] && rs_a[i] == cr.addr[31:2] && rs_h[i] == cr.wdata[47:32]) sc_ok = 1'b1;
+        // LR: a própria entrada da thread, senão uma livre
+        lr_ok = 1'b0; lr_id = '0;
+        for (int i = 0; i < NRES; i++) if (!rs_v[i]) begin lr_ok = 1'b1; lr_id = $clog2(NRES)'(i); end
+        for (int i = 0; i < NRES; i++)
+            if (rs_v[i] && rs_h[i] == cr.wdata[47:32]) begin lr_ok = 1'b1; lr_id = $clog2(NRES)'(i); end
+    end
+
+    // ---------------------------------------------------------------------
     // Saídas
     // ---------------------------------------------------------------------
     assign req_ready = !in_v || (op == OP_NEW);
@@ -257,6 +325,7 @@ module krypton_l2_bank
             logic haz;
             haz = 1'b0;
             for (int k = 0; k < NWB; k++) if (wq_v[k] && wq_a[k][31:6] == m_line[i]) haz = 1'b1;
+            if (e2_wb && e2_wba[31:6] == m_line[i]) haz = 1'b1;
             if (m_v[i] && m_need[i] && !haz) begin fq_v = 1'b1; fq_id = MID_W'(i); end
         end
     end
@@ -279,7 +348,7 @@ module krypton_l2_bank
 `endif
 
     assign flush_done = (fl_st == FL_DONE);
-    assign busy = in_v || (m_v != 0) || fb_v || (wq_n != 0) || (rq_n != 0);
+    assign busy = in_v || (m_v != 0) || fb_v || e2_rsp || e2_wr || e2_wb || (wq_n != 0) || (rq_n != 0);
 
     // ---------------------------------------------------------------------
     // Sequencial
@@ -290,15 +359,13 @@ module krypton_l2_bank
             m_v <= '0; m_rdy <= '0; m_need <= '0; m_out <= '0;
             in_v <= 1'b0; rq_hd <= '0; rq_n <= '0; fb_v <= 1'b0;
             wq_v <= '0; wq_sent <= '0; wq_hd <= '0; wq_tl <= '0; wq_snd <= '0; wq_n <= '0;
-            fl_st <= FL_IDLE; fl_cnt <= '0;
+            e2_wr <= 1'b0; e2_amo <= 1'b0; e2_rsp <= 1'b0; e2_wb <= 1'b0;
+            fl_st <= FL_IDLE; fl_cnt <= '0; rs_v <= '0; rs_old <= '0; rs_tmr <= '0;
             perf_hits <= '0; perf_misses <= '0;
         end else begin
-            logic       rsp_push;
-            mrsp_t      rsp_d;
-            logic       wb_push;
-            logic [31:0] wb_a;
-            logic [511:0] wb_d;
-            rsp_push = 1'b0; rsp_d = '0; wb_push = 1'b0; wb_a = '0; wb_d = '0;
+            rs_tmr <= rs_tmr + 1'b1;
+            if (rs_tmr == '0) begin rs_v <= rs_v & ~rs_old; rs_old <= '1; end
+            e2_wr <= 1'b0; e2_amo <= 1'b0; e2_rsp <= 1'b0; e2_wb <= 1'b0;
 
             // ---------------- entrada ----------------
             if (req_ready) begin
@@ -308,18 +375,16 @@ module krypton_l2_bank
 
             // ---------------- preenchimento chegando ----------------
             if (mrd_rsp_valid && mrd_rsp_ready) begin
-                fb_v <= 1'b1; fb_id <= mrd_rsp_id; fb_data <= mrd_rsp_data;
+                fb_v <= 1'b1; fb_id <= mrd_rsp_id; fl_line <= m_line[mrd_rsp_id]; fb_data <= mrd_rsp_data;
             end
 
             case (op)
                 OP_FILL: begin
                     if (fi_dirty) begin
-                        wb_push = 1'b1;
-                        wb_a = f_addr(tag_a[fi_idx][fi_way], fi_idx);
-                        wb_d = data_a[fi_idx][fi_way];
+                        e2_wb  <= 1'b1;
+                        e2_wba <= f_addr(tags[fi_way], fi_idx);
                     end
-                    data_a[fi_idx][fi_way]  <= fb_data;
-                    tag_a[fi_idx][fi_way]   <= fl_line[25 -: TG_W];
+                    e2_wr <= 1'b1; e2_mask <= '1; e2_data <= fb_data; e2_a <= {fi_idx, fi_way};
                     val_a[fi_idx][fi_way]   <= 1'b1;
                     dirty_a[fi_idx][fi_way] <= 1'b0;
                     rr_a[fi_idx] <= fi_way + 1'b1;
@@ -331,9 +396,8 @@ module krypton_l2_bank
                 end
                 OP_FLUSH: begin
                     if (fs_dirty) begin
-                        wb_push = 1'b1;
-                        wb_a = f_addr(tag_a[fs_idx][fs_way], fs_idx);
-                        wb_d = data_a[fs_idx][fs_way];
+                        e2_wb  <= 1'b1;
+                        e2_wba <= f_addr(tags[fs_way], fs_idx);
                         dirty_a[fs_idx][fs_way] <= 1'b0;
                     end
                     if (flush_inval) val_a[fs_idx][fs_way] <= 1'b0;
@@ -342,33 +406,33 @@ module krypton_l2_bank
                 end
                 OP_REPLAY, OP_NEW: begin
                     if (c_go_hit || c_alloc) begin
-                        logic [511:0] line;
                         logic [WAY_W-1:0] wy;
-                        wy   = c_go_hit ? c_way : a_way;
-                        line = c_go_hit ? data_a[c_idx][wy] : '0;
-                        rsp_push = 1'b1;
-                        rsp_d.tag = cr.tag;
-                        if (cr.amo) begin
-                            logic [31:0] old;
-                            old = line[cr.addr[5:2]*32 +: 32];
-                            rsp_d.rdata = {480'b0, old};
-                            line[cr.addr[5:2]*32 +: 32] = amo_calc(cr.amo_op, old, cr.wdata[31:0]);
-                            data_a[c_idx][wy] <= line;
+                        logic             wr;
+                        wy = c_go_hit ? c_way : a_way;
+                        wr = cr.amo ? (cr.amo_op != AMO_LR && !(cr.amo_op == AMO_SC && !sc_ok)) : cr.we;
+                        e2_rsp  <= 1'b1; e2_tag <= cr.tag; e2_port <= cp;
+                        e2_word <= cr.amo; e2_wsel <= cr.addr[5:2];
+                        e2_one  <= cr.amo && cr.amo_op == AMO_SC && !sc_ok;
+                        e2_zero <= cr.amo ? cr.amo_op == AMO_SC : cr.we;
+                        e2_a    <= {c_idx, wy};
+                        e2_wr   <= wr;
+                        e2_amo  <= cr.amo && cr.amo_op != AMO_SC && cr.amo_op != AMO_LR;
+                        e2_aop  <= cr.amo_op;
+                        e2_mask <= cr.amo ? 64'hF << {cr.addr[5:2], 2'b0} : cr.wmask;
+                        if (cr.amo || cr.we) e2_data <= cr.amo ? {16{cr.wdata[31:0]}} : cr.wdata;
+                        if (cr.amo && cr.amo_op == AMO_LR && lr_ok) begin
+                            rs_v[lr_id] <= 1'b1; rs_a[lr_id] <= cr.addr[31:2];
+                            rs_h[lr_id] <= cr.wdata[47:32]; rs_old[lr_id] <= 1'b0;
+                        end
+                        if (wr) begin
                             dirty_a[c_idx][wy] <= 1'b1;
-                        end else if (cr.we) begin
-                            for (int b = 0; b < 64; b++) if (cr.wmask[b]) line[b*8 +: 8] = cr.wdata[b*8 +: 8];
-                            data_a[c_idx][wy] <= line;
-                            dirty_a[c_idx][wy] <= 1'b1;
-                        end else begin
-                            rsp_d.rdata = line;
+                            for (int i = 0; i < NRES; i++) if (rs_a[i][29:4] == cr.addr[31:6]) rs_v[i] <= 1'b0;
                         end
                         if (c_alloc) begin
                             if (a_dirty) begin
-                                wb_push = 1'b1;
-                                wb_a = f_addr(tag_a[c_idx][a_way], c_idx);
-                                wb_d = data_a[c_idx][a_way];
+                                e2_wb  <= 1'b1;
+                                e2_wba <= f_addr(tags[a_way], c_idx);
                             end
-                            tag_a[c_idx][wy] <= c_tag;
                             val_a[c_idx][wy] <= 1'b1;
                             rr_a[c_idx] <= a_way + 1'b1;
                         end
@@ -384,7 +448,6 @@ module krypton_l2_bank
                         m_out[id]  <= 1'b0;
                         m_line[id] <= cr.addr[31:6];
                         if (op == OP_NEW) begin
-                            m_req[id]  <= cr;
                             m_port[id] <= cp;
                             for (int j = 0; j < NMSHR; j++) begin
                                 m_older[j][id] <= m_v[j];   // as válidas são mais antigas
@@ -407,12 +470,13 @@ module krypton_l2_bank
             begin
                 logic pop;
                 pop = rsp_valid && rsp_ready;
-                if (rsp_push) begin
-                    rq_d[2'(rq_hd + rq_n[1:0])] <= rsp_d;
-                    rq_p[2'(rq_hd + rq_n[1:0])] <= cp;
+                if (e2_rsp) begin
+                    rq_d[2'(rq_hd + rq_n[1:0])].tag   <= e2_tag;
+                    rq_d[2'(rq_hd + rq_n[1:0])].rdata <= e2_one ? 512'd1 : e2_zero ? '0 : e2_word ? {480'b0, e2_old} : dq;
+                    rq_p[2'(rq_hd + rq_n[1:0])] <= e2_port;
                 end
                 if (pop) rq_hd <= rq_hd + 1;
-                rq_n <= rq_n + (rsp_push ? 3'd1 : 3'd0) - (pop ? 3'd1 : 3'd0);
+                rq_n <= rq_n + (e2_rsp ? 3'd1 : 3'd0) - (pop ? 3'd1 : 3'd0);
             end
 
             // ---------------- fila de write-back ----------------
@@ -420,20 +484,20 @@ module krypton_l2_bank
                 logic snd, ack;
                 snd = mwr_valid && mwr_ready;
                 ack = mwr_ack;
-                if (wb_push) begin
+                if (e2_wb) begin
                     wq_v[wq_tl] <= 1'b1; wq_sent[wq_tl] <= 1'b0;
-                    wq_a[wq_tl] <= wb_a; wq_d[wq_tl] <= wb_d;
+                    wq_a[wq_tl] <= e2_wba; wq_d[wq_tl] <= dq;
                     wq_tl <= wq_tl + 1'b1;
                 end
                 if (snd) begin wq_sent[wq_snd] <= 1'b1; wq_snd <= wq_snd + 1'b1; end
                 if (ack) begin wq_v[wq_hd] <= 1'b0; wq_hd <= wq_hd + 1'b1; end
-                wq_n <= wq_n + (wb_push ? 1 : 0) - (ack ? 1 : 0);
+                wq_n <= wq_n + (e2_wb ? 1 : 0) - (ack ? 1 : 0);
             end
 
             // ---------------- flush ----------------
             case (fl_st)
                 FL_IDLE:  if (flush_req && !in_v && m_v == 0 && !fb_v) begin fl_st <= FL_RUN; fl_cnt <= '0; end
-                FL_DRAIN: if (wq_n == 0 && !wb_push) fl_st <= FL_DONE;
+                FL_DRAIN: if (wq_n == 0 && !e2_wb) fl_st <= FL_DONE;
                 FL_DONE:  if (!flush_req) fl_st <= FL_IDLE;
                 default: ;
             endcase

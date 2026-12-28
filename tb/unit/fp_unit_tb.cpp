@@ -1,11 +1,13 @@
 // Teste aleatório das operações binary32 da Krypton contra a FPU do host.
 #include "Vfp_unit_top.h"
 #include "verilated.h"
+#include <algorithm>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <random>
 
 static Vfp_unit_top *dut;
@@ -104,6 +106,87 @@ static uint32_t ref_minmax(uint32_t a, uint32_t b, bool mx) {
     return mx ? (fa > fb ? a : b) : (fa < fb ? a : b);
 }
 
+// ---- lane em pipeline: uma operação por ciclo, resultado 5 ciclos depois ----
+enum { L_ADD, L_SUB, L_MUL, L_MADD, L_MSUB, L_NMSUB, L_NMADD, L_SGNJ, L_SGNJN, L_SGNJX, L_MIN, L_MAX,
+       L_CVTWS, L_CVTWUS, L_MVXW, L_EQ, L_LT, L_LE, L_CLASS, L_CVTSW, L_CVTSWU, L_PK8 = 24, L_PK8H, L_UP8 };
+struct LExp { int op, rm; uint32_t a, b, c, r, f; };
+static std::deque<LExp> lq;
+static int host_flags() {
+    int e = fetestexcept(FE_ALL_EXCEPT);
+    return ((e & FE_INVALID) ? 16 : 0) | ((e & FE_DIVBYZERO) ? 8 : 0) | ((e & FE_OVERFLOW) ? 4 : 0) |
+           ((e & FE_UNDERFLOW) ? 2 : 0) | ((e & FE_INEXACT) ? 1 : 0);
+}
+static bool is_snan(uint32_t u) { return isnanu(u) && !(u & 0x400000); }
+static uint32_t ref_u8(float f) { if (!(f > 0)) return 0; if (f >= 1) return 255; return (uint32_t)std::floor((double)f * 255.0 + 0.5); }
+static void lane_tick(const LExp *e) {
+    dut->l_valid = e != nullptr;
+    if (e) { dut->l_op = e->op; dut->rm = e->rm; dut->a = e->a; dut->b = e->b; dut->c = e->c; }
+    dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval();
+    if (e) lq.push_back(*e); else lq.push_back({-1});
+    if (lq.size() == 5) {
+        LExp x = lq.front(); lq.pop_front();
+        if (x.op >= 0) {
+            char nm[32]; snprintf(nm, sizeof nm, "lane.op%d", x.op);
+            check(nm, x.rm, x.a, x.b, x.c, dut->l_res, x.r);
+            snprintf(nm, sizeof nm, "lane.op%d.flags", x.op);
+            check(nm, x.rm, x.a, x.b, x.c, dut->l_flags, x.f);
+        }
+    }
+}
+static void lane_rand(uint32_t a, uint32_t b, uint32_t c, int rm) {
+    static const int ops[] = {L_ADD, L_SUB, L_MUL, L_MADD, L_MSUB, L_NMSUB, L_NMADD, L_CVTSW, L_CVTSWU, L_CVTWS, L_CVTWUS,
+                              L_MIN, L_MAX, L_EQ, L_LT, L_LE, L_CLASS, L_SGNJ, L_SGNJN, L_SGNJX, L_PK8, L_PK8H, L_UP8,
+                              L_MADD, L_MUL, L_ADD, L_MADD};
+    LExp e{ops[rng() % (sizeof ops / sizeof *ops)], rm, a, b, c, 0, 0};
+    float fa = u2f(a), fb = u2f(b), fc = u2f(c), r = 0;
+    int32_t ia = (int32_t)a;
+    bool sn2 = is_snan(a) || is_snan(b), nn = isnanu(a) || isnanu(b);
+    fesetround(host_rm[rm]); feclearexcept(FE_ALL_EXCEPT);
+    BAR(fa); BAR(fb); BAR(fc); BAR(ia);
+    bool host = true;
+    switch (e.op) {
+    case L_ADD: r = fa + fb; break;
+    case L_SUB: r = fa - fb; break;
+    case L_MUL: r = fa * fb; break;
+    case L_MADD: r = std::fma(fa, fb, fc); break;
+    case L_MSUB: r = std::fma(fa, fb, -fc); break;
+    case L_NMSUB: r = std::fma(-fa, fb, fc); break;
+    case L_NMADD: r = std::fma(-fa, fb, -fc); break;
+    case L_CVTSW: r = (float)ia; break;
+    case L_CVTSWU: r = (float)a; break;
+    default: host = false;
+    }
+    BAR(r);
+    e.f = host ? host_flags() : 0;
+    fesetround(FE_TONEAREST); feclearexcept(FE_ALL_EXCEPT);
+    if (host) {
+        e.r = canon(r);
+        // inf*0 + qNaN: IEEE deixa a critério; o RISC-V exige NV
+        if (e.op >= L_MADD && e.op <= L_NMADD && ((std::isinf(fa) && fb == 0) || (std::isinf(fb) && fa == 0))) e.f = 16;
+    } else switch (e.op) {
+    case L_CVTWS: case L_CVTWUS: {
+        bool sg = e.op == L_CVTWS;
+        e.r = ref_f2i(a, sg, rm);
+        double t = fa, n = sg ? (double)(int32_t)e.r : (double)e.r, d;
+        fesetround(host_rm[rm]); BAR(t); d = std::nearbyint(t); BAR(d); fesetround(FE_TONEAREST);
+        e.f = (std::isnan(fa) || d != n) ? 16 : (t != n ? 1 : 0);
+        break; }
+    case L_MIN: e.r = ref_minmax(a, b, false); e.f = sn2 ? 16 : 0; break;
+    case L_MAX: e.r = ref_minmax(a, b, true); e.f = sn2 ? 16 : 0; break;
+    case L_EQ: e.r = fa == fb; e.f = sn2 ? 16 : 0; break;
+    case L_LT: e.r = fa < fb; e.f = nn ? 16 : 0; break;
+    case L_LE: e.r = fa <= fb; e.f = nn ? 16 : 0; break;
+    case L_CLASS: e.r = ref_class(a); break;
+    case L_SGNJ: e.r = (a & 0x7FFFFFFF) | (b & 0x80000000); break;
+    case L_SGNJN: e.r = (a & 0x7FFFFFFF) | (~b & 0x80000000); break;
+    case L_SGNJX: e.r = a ^ (b & 0x80000000); break;
+    case L_PK8: e.r = ref_u8(fa) | (ref_u8(fb) << 8); break;
+    case L_PK8H: e.r = (ref_u8(fa) << 16) | (ref_u8(fb) << 24); break;
+    case L_UP8: e.r = f2u((float)(((a >> (8 * (b & 3))) & 255) / 255.0)); break;
+    }
+    lane_tick((rng() % 8) ? &e : nullptr);
+}
+
 static uint32_t run_ds(bool sq, int rm, uint32_t a, uint32_t b) {
     dut->rm = rm; dut->a = a; dut->b = b; dut->ds_sqrt = sq; dut->ds_start = 1;
     dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval();
@@ -115,6 +198,7 @@ static uint32_t run_ds(bool sq, int rm, uint32_t a, uint32_t b) {
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     long n = argc > 1 ? atol(argv[1]) : 200000;
+    if (argc > 2) rng.seed(12345 + atol(argv[2]) * 7919);
     dut = new Vfp_unit_top;
     dut->rst_n = 0; dut->clk = 0; dut->eval(); dut->rst_n = 1; dut->eval();
 
@@ -130,12 +214,12 @@ int main(int argc, char **argv) {
         // barreiras: impedem o GCC de mover as operações para fora do modo de arredondamento
         fesetround(host_rm[rm]);
         BAR(fa); BAR(fb); BAR(fc); BAR(i64); BAR(ia); BAR(ua);
-        float x_fma = std::fma(fa, fb, fc), x_add = fa + fb, x_mul = fa * fb, x_div = fa / fb;
-        float x_sqrt = std::sqrt(fa), x_i2f = (float)ia, x_u2f = (float)ua, x_l2f = (float)i64;
-        BAR(x_fma); BAR(x_add); BAR(x_mul); BAR(x_div); BAR(x_sqrt); BAR(x_i2f); BAR(x_u2f); BAR(x_l2f);
+        float x_fma = std::fma(fa, fb, fc), x_add = fa + fb, x_mul = fa * fb;
+        float x_i2f = (float)ia, x_u2f = (float)ua, x_l2f = (float)i64;
+        BAR(x_fma); BAR(x_add); BAR(x_mul); BAR(x_i2f); BAR(x_u2f); BAR(x_l2f);
         fesetround(FE_TONEAREST);
-        uint32_t r_fma = canon(x_fma), r_add = canon(x_add), r_mul = canon(x_mul), r_div = canon(x_div);
-        uint32_t r_sqrt = canon(x_sqrt), r_i2f = f2u(x_i2f), r_u2f = f2u(x_u2f), r_l2f = f2u(x_l2f);
+        uint32_t r_fma = canon(x_fma), r_add = canon(x_add), r_mul = canon(x_mul);
+        uint32_t r_i2f = f2u(x_i2f), r_u2f = f2u(x_u2f), r_l2f = f2u(x_l2f);
 
         check("fma", rm, a, b, c, eval(0, rm, a, b, c), r_fma);
         check("add", rm, a, b, 0, eval(1, rm, a, b, 0), r_add);
@@ -153,9 +237,20 @@ int main(int argc, char **argv) {
         check("max", 0, a, b, 0, eval(9, 0, a, b, 0), ref_minmax(a, b, true));
         check("class", 0, a, 0, 0, eval(10, 0, a, 0, 0), ref_class(a));
         check("mul.rmm", 4, a, b, 0, eval(2, 4, a, b, 0), ref_mul_rmm(a, b));
+        lane_rand(a, b, c, rm);
         if ((i & 3) == 0) {
-            check("div", rm, a, b, 0, run_ds(false, rm, a, b), r_div);
-            check("sqrt", rm, a, 0, 0, run_ds(true, rm, a, 0), r_sqrt);
+            while (!lq.empty() && lq.size() && std::any_of(lq.begin(), lq.end(), [](const LExp &x) { return x.op >= 0; })) lane_tick(nullptr);
+            lq.clear(); lane_tick(nullptr); lane_tick(nullptr); lane_tick(nullptr); lane_tick(nullptr);
+            int rd = (i >> 2) & 3;      // i&3 == 0: usa outros bits para cobrir os modos
+            float qd, qs; int fd, fs;
+            fesetround(host_rm[rd]); feclearexcept(FE_ALL_EXCEPT); BAR(fa); BAR(fb);
+            qd = fa / fb; BAR(qd); fd = host_flags(); feclearexcept(FE_ALL_EXCEPT);
+            BAR(fa); qs = std::sqrt(fa); BAR(qs); fs = host_flags();
+            fesetround(FE_TONEAREST);
+            check("div", rd, a, b, 0, run_ds(false, rd, a, b), canon(qd));
+            check("div.flags", rd, a, b, 0, dut->ds_flags, fd);
+            check("sqrt", rd, a, 0, 0, run_ds(true, rd, a, 0), canon(qs));
+            check("sqrt.flags", rd, a, 0, 0, dut->ds_flags, fs);
         }
     }
     printf("fp_unit: %ld verificações, %ld erros\n", checks, errors);

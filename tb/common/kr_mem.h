@@ -29,8 +29,17 @@ struct SparseMem {
         for (int i = 0; i < 64; i++) if ((mask >> i) & 1) p[i] = src[i];
     }
     // AMO de 32 bits; devolve o valor antigo
-    uint32_t amo(uint64_t a, int op, uint32_t v) {
+    bool resv = false; uint64_t resv_a = 0; uint32_t resv_h = 0;   // LR/SC (uma reserva)
+    uint32_t amo(uint64_t a, int op, uint32_t v, uint32_t hart = 0) {
         uint32_t o = rd32(a), n = o;
+        if (op == 9) { resv = true; resv_a = a; resv_h = hart; return o; }
+        if (op == 10) {
+            bool ok = resv && resv_a == a && resv_h == hart;
+            resv = false;
+            if (ok) wr32(a, v);
+            return ok ? 0 : 1;
+        }
+        if ((resv_a ^ a) < 64) resv = false;
         switch (op) {
         case 0: n = v; break;
         case 1: n = o + v; break;

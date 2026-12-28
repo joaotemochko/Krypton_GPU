@@ -1,4 +1,4 @@
-/* crt0 do programa da CPU Nebula (M-mode, bare-metal) */
+/* crt0 do programa da CPU (Nebula ou Supernova) (M-mode, bare-metal) */
     .section .text.start, "ax"
     .globl _start
 _start:

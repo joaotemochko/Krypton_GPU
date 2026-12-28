@@ -5,9 +5,9 @@
  * @module krypton_fdivsqrt
  * @brief FDIV.S / FSQRT.S para NT lanes em paralelo (lockstep).
  *
- *  Recorrência de dígitos radix-2 (1 bit/ciclo): 27 iterações para divisão,
- *  28 para raiz. O resto vira sticky e o arredondamento final usa
- *  fp_round_pack, logo o resultado é corretamente arredondado.
+ *  Recorrência de dígitos com 2 bits por ciclo (dois passos radix-2 encadeados): 28
+ *  bits de quociente ou raiz em 14 ciclos. O resto vira sticky e o arredondamento final usa
+ *  um arredondador próprio, logo o resultado é corretamente arredondado.
  *  Protocolo: 'start' (com 'busy'=0) -> 'done' por 1 ciclo.
  */
 module krypton_fdivsqrt
@@ -24,7 +24,8 @@ module krypton_fdivsqrt
     input  wire  [NT-1:0][31:0]  b,
     output logic                 busy,
     output logic                 done,
-    output logic [NT-1:0][31:0]  result
+    output logic [NT-1:0][31:0]  result,
+    output logic [NT-1:0][4:0]   flags       // {NV, DZ, OF, UF, NX}
 );
     logic [5:0]  cnt;
     logic        op_sqrt;
@@ -33,10 +34,11 @@ module krypton_fdivsqrt
     // estado por lane
     logic [NT-1:0]       special;     // resultado já conhecido
     logic [NT-1:0][31:0] spec_val;
+    logic [NT-1:0][1:0]  spec_f;      // {NV, DZ}
     logic [NT-1:0]       sgn;
-    int                  expo [NT];   // expoente do LSB do quociente/raiz
+    logic signed [10:0]  expo [NT];   // expoente do LSB do quociente/raiz
     logic [NT-1:0][27:0] q;           // quociente/raiz parcial
-    logic [NT-1:0][57:0] rem;         // resto parcial
+    logic [NT-1:0][31:0] rem;         // resto parcial
     logic [NT-1:0][24:0] dvs;         // divisor
     logic [NT-1:0][55:0] rad;         // radicando (sqrt) consumido 2 bits/ciclo
 
@@ -44,8 +46,7 @@ module krypton_fdivsqrt
     function automatic void norm(input logic [31:0] x, output logic [23:0] m, output int e);
         int lz;
         fp_unpack(x, m, e);
-        lz = 0;
-        for (int i = 23; i >= 0; i--) if (m[i]) begin lz = 23 - i; break; end
+        lz = int'(lzc128({m, 104'b0}));
         m = m << lz;
         e = e - lz;
     endfunction
@@ -61,12 +62,13 @@ module krypton_fdivsqrt
                 busy    <= 1'b1;
                 op_sqrt <= is_sqrt;
                 op_rm   <= rm;
-                cnt     <= is_sqrt ? 6'd28 : 6'd27;
+                cnt     <= 6'd14;
                 for (int l = 0; l < NT; l++) begin
                     logic [23:0] ma, mb;
                     int          ea, eb;
                     special[l] <= 1'b0;
                     spec_val[l] <= '0;
+                    spec_f[l] <= '0;
                     q[l] <= '0;
                     if (!is_sqrt) begin
                         sgn[l] <= a[l][31] ^ b[l][31];
@@ -74,21 +76,25 @@ module krypton_fdivsqrt
                             (fp_is_inf(a[l]) && fp_is_inf(b[l])) ||
                             (fp_is_zero(a[l]) && fp_is_zero(b[l]))) begin
                             special[l] <= 1'b1; spec_val[l] <= FP_QNAN;
+                            spec_f[l][1] <= fp_is_snan(a[l]) || fp_is_snan(b[l]) ||
+                                            (!fp_is_nan(a[l]) && !fp_is_nan(b[l]));
                         end else if (fp_is_inf(a[l]) || fp_is_zero(b[l])) begin
+                            spec_f[l][0] <= !fp_is_inf(a[l]);
                             special[l] <= 1'b1; spec_val[l] <= {a[l][31] ^ b[l][31], 8'hFF, 23'b0};
                         end else if (fp_is_zero(a[l]) || fp_is_inf(b[l])) begin
                             special[l] <= 1'b1; spec_val[l] <= {a[l][31] ^ b[l][31], 31'b0};
                         end
                         norm(a[l], ma, ea);
                         norm(b[l], mb, eb);
-                        // a/b = (ma/mb) * 2^(ea-eb); quociente Q = floor(ma*2^26/mb)
-                        rem[l]  <= {34'b0, ma};
+                        // a/b = (ma/mb) * 2^(ea-eb); quociente Q = floor(ma*2^27/mb)
+                        rem[l]  <= {8'b0, ma};
                         dvs[l]  <= {1'b0, mb};
-                        expo[l] <= ea - eb - 26;
+                        expo[l] <= ea - eb - 27;
                     end else begin
                         sgn[l] <= 1'b0;
                         if (fp_is_nan(a[l]) || (a[l][31] && !fp_is_zero(a[l]))) begin
                             special[l] <= 1'b1; spec_val[l] <= FP_QNAN;
+                            spec_f[l][1] <= !fp_is_nan(a[l]) || fp_is_snan(a[l]);
                         end else if (fp_is_zero(a[l]) || fp_is_inf(a[l])) begin
                             special[l] <= 1'b1; spec_val[l] <= a[l];
                         end
@@ -107,27 +113,22 @@ module krypton_fdivsqrt
                 end
             end else if (busy) begin
                 for (int l = 0; l < NT; l++) begin
-                    if (!op_sqrt) begin
-                        if (rem[l] >= {33'b0, dvs[l]}) begin
-                            q[l]   <= {q[l][26:0], 1'b1};
-                            rem[l] <= (rem[l] - {33'b0, dvs[l]}) << 1;
-                        end else begin
-                            q[l]   <= {q[l][26:0], 1'b0};
-                            rem[l] <= rem[l] << 1;
-                        end
-                    end else begin
-                        logic [57:0] r2, trial;
-                        r2    = {rem[l][55:0], rad[l][55:54]};
-                        trial = {28'b0, q[l], 2'b01};
-                        rad[l] <= rad[l] << 2;
-                        if (r2 >= trial) begin
-                            rem[l] <= r2 - trial;
-                            q[l]   <= {q[l][26:0], 1'b1};
-                        end else begin
-                            rem[l] <= r2;
-                            q[l]   <= {q[l][26:0], 1'b0};
-                        end
+                    logic [31:0] r, r2, t;
+                    logic [27:0] qq;
+                    logic [55:0] rd;
+                    logic        ge;
+                    r = rem[l]; qq = q[l]; rd = rad[l];
+                    for (int k = 0; k < 2; k++) begin
+                        r2 = op_sqrt ? {r[29:0], rd[55:54]} : r;
+                        t  = op_sqrt ? {2'b0, qq, 2'b01} : {7'b0, dvs[l]};
+                        ge = (r2 >= t);
+                        r  = ge ? r2 - t : r2;
+                        if (!op_sqrt) r = r << 1;
+                        qq = {qq[26:0], ge};
+                        rd = rd << 2;
                     end
+                    rem[l] <= r; q[l] <= qq;
+                    if (op_sqrt) rad[l] <= rd;
                 end
                 cnt <= cnt - 1;
                 if (cnt == 1) begin
@@ -138,12 +139,57 @@ module krypton_fdivsqrt
         end
     end
 
-    // arredondamento final (combinacional sobre o estado final)
+    // arredondamento final (combinacional sobre o estado final). O quociente
+    // tem 28 bits (q em [2^26, 2^28)) e a raiz 28 (q em [2^27, 2^28)): basta alinhar.
     always_comb begin
         for (int l = 0; l < NT; l++) begin
-            logic [95:0] mag;
-            mag = {67'b0, q[l], rem[l] != 0};
-            result[l] = special[l] ? spec_val[l] : fp_round_pack(sgn[l], mag, expo[l] - 1, op_rm);
+            logic [27:0] n;
+            logic        st, g, inc, nx, ovf, tiny, h, ht;
+            int          e, sh;
+            logic [55:0] w;
+            logic [31:0] r;
+            // normaliza: MSB em n[27]
+            n = q[l]; e = expo[l] + 27;
+            for (int i = 0; i < 2; i++) if (!n[27]) begin n = n << 1; e = e - 1; end
+            // subnormal: desloca à direita até o expoente mínimo
+            sh = (e < -126) ? -126 - e : 0;
+            if (sh > 28) sh = 28;
+            w  = {n, 28'b0} >> sh;
+            st = (rem[l] != 0) || (|w[29:0]);
+            g  = w[31]; h = w[30]; ht = st;
+            case (op_rm)
+                RM_RTZ:  inc = 1'b0;
+                RM_RDN:  inc = sgn[l] & (g | h | st);
+                RM_RUP:  inc = !sgn[l] & (g | h | st);
+                RM_RMM:  inc = g;
+                default: inc = g & (h | st | w[32]);
+            endcase
+            nx  = g | h | st;
+            r   = {1'b0, (sh != 0 || !w[55]) ? 8'd0 : 8'(e + 127), w[54:32]} + {31'b0, inc};
+            ovf = (e > 127) || (r[30:23] == 8'hFF);
+            // tininess após o arredondamento com expoente ilimitado
+            begin
+                logic i2;
+                case (op_rm)
+                    RM_RTZ:  i2 = 1'b0;
+                    RM_RDN:  i2 = sgn[l] & (h | ht);
+                    RM_RUP:  i2 = !sgn[l] & (h | ht);
+                    default: i2 = h;     // RNE (LSB = 1) e RMM
+                endcase
+                tiny = (sh != 0) && !((&w[54:32]) && g && i2);
+            end
+            flags[l] = '0;
+            if (special[l]) begin
+                result[l] = spec_val[l]; flags[l][4:3] = spec_f[l];
+            end else if (ovf) begin
+                result[l] = {sgn[l], 8'hFF, 23'b0};
+                if (op_rm == RM_RTZ || (op_rm == RM_RDN && !sgn[l]) || (op_rm == RM_RUP && sgn[l]))
+                    result[l] = {sgn[l], FP_MAXF[30:0]};
+                flags[l] = 5'b00101;
+            end else begin
+                result[l] = {sgn[l], r[30:0]};
+                flags[l] = {3'b0, tiny & nx, nx};
+            end
         end
     end
 

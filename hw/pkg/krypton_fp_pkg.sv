@@ -10,10 +10,9 @@
  *    RISC-V (RNE, RTZ, RDN, RUP, RMM), com suporte completo a subnormais.
  *  - ADD/SUB/MUL são feitos pelo mesmo caminho FMA (a*1+c, a*b+(-0)), que é exato.
  *  - NaN de saída é sempre o NaN canônico RISC-V (0x7FC00000).
- *  - Flags de exceção (fflags) não são acumuladas pela GPU.
- *
- *  As funções são combinacionais; os módulos que as usam inserem registradores
- *  de pipeline depois delas (a síntese faz o retiming).
+ *  - O caminho de execução dos shaders usa krypton_fma_pipe/krypton_fpu_lane (em
+ *    pipeline, com fflags); fp_fma e derivadas são o modelo combinacional de
+ *    referência e servem a cálculos multiciclo.
  */
 package krypton_fp_pkg;
 
@@ -230,6 +229,41 @@ package krypton_fp_pkg;
         return fp_lt(a, b) || fp_eq(a, b);
     endfunction
 
+    // Cor: float -> unorm8 = floor(clamp(f,0,1)*255 + 0,5), exato
+    function automatic logic [7:0] fp_to_unorm8(input logic [31:0] f);
+        logic [31:0] m;
+        logic [4:0]  sh;
+        logic [8:0]  t;
+        if (f[31] || fp_is_nan(f) || f[30:23] < 8'd117) return 8'd0;   // f < 2^-10
+        if (f[30:23] >= 8'd127) return 8'd255;
+        m  = {1'b1, f[22:0], 8'b0} - {8'b0, 1'b1, f[22:0]};            // mantissa * 255
+        sh = 5'(8'd126 - f[30:23]);                                    // 0..9
+        t  = 9'((m >> sh) >> 23);
+        return 8'((t + 9'd1) >> 1);
+    endfunction
+    // unorm8 -> float = c/255 arredondado (a expansão binária de c/255 repete o byte c)
+    function automatic logic [31:0] fp_from_unorm8(input logic [7:0] c);
+        logic [39:0] r;
+        logic [2:0]  lz;
+        logic [30:0] v;
+        if (c == 0) return 32'h0;
+        lz = 3'd0;
+        for (int i = 0; i < 8; i++) if (c[i]) lz = 3'(7 - i);
+        r = {5{c}} << lz;
+        v = {8'(8'd126 - 8'(lz)), r[38:16]} + {30'b0, r[15]};
+        return {1'b0, v};
+    endfunction
+    // produto de 4 canais unorm8 (a*b/255 arredondado)
+    function automatic logic [31:0] unorm8x4_mul(input logic [31:0] a, input logic [31:0] b);
+        logic [31:0] o;
+        logic [15:0] p;
+        for (int i = 0; i < 4; i++) begin
+            p = a[i*8 +: 8] * b[i*8 +: 8] + 16'd128;
+            o[i*8 +: 8] = 8'((p + (p >> 8)) >> 8);
+        end
+        return o;
+    endfunction
+
     // FMIN/FMAX (RISC-V >= 2.2: NaN só se ambos forem NaN; -0 < +0)
     function automatic logic [31:0] fp_minmax(input logic [31:0] a, input logic [31:0] b, input logic is_max);
         if (fp_is_nan(a) && fp_is_nan(b)) return FP_QNAN;
@@ -259,6 +293,36 @@ package krypton_fp_pkg;
         r[8] = ef & !fz & !a[22];
         r[9] = ef & !fz & a[22];
         return r;
+    endfunction
+
+    // zeros à esquerda de um valor de 128 bits, em árvore (x != 0; com x = 0 devolve 127)
+    function automatic logic [6:0] lzc128(input logic [127:0] x);
+        logic [127:0]      nz;
+        logic [127:0][6:0] c;
+        nz = x; c = '0;
+        for (int k = 0; k < 7; k++)
+            for (int i = 0; i < (64 >> k); i++) begin
+                c[i]  = nz[2*i+1] ? c[2*i+1] : (c[2*i] | (7'd1 << k));
+                nz[i] = nz[2*i+1] | nz[2*i];
+            end
+        return c[0];
+    endfunction
+
+    // soma de 96 bits com seleção de carry a cada 24: devolve a+b (r0) e a+b+1 (r1)
+    function automatic logic [191:0] add2_96(input logic [95:0] a, input logic [95:0] b);
+        logic [95:0] r0, r1;
+        logic        c0, c1;
+        c0 = 1'b0; c1 = 1'b1;
+        for (int i = 0; i < 4; i++) begin
+            logic [24:0] s0, s1;
+            s0 = {1'b0, a[i*24 +: 24]} + {1'b0, b[i*24 +: 24]};
+            s1 = {1'b0, a[i*24 +: 24]} + {1'b0, b[i*24 +: 24]} + 25'd1;
+            r0[i*24 +: 24] = c0 ? s1[23:0] : s0[23:0];
+            r1[i*24 +: 24] = c1 ? s1[23:0] : s0[23:0];
+            c0 = c0 ? s1[24] : s0[24];
+            c1 = c1 ? s1[24] : s0[24];
+        end
+        return {r1, r0};
     endfunction
 
 endpackage

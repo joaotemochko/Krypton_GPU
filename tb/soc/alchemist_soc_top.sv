@@ -1,11 +1,19 @@
 `timescale 1ns/1ps
 `default_nettype none
 
-// Alchemist RV SoC (núcleo de simulação): cluster Nebula RV64 + GPU Krypton.
+// Alchemist RV SoC (núcleo de simulação): cluster RV64 (Nebula ou Supernova) + GPU Krypton.
+// Os dois clusters têm as mesmas portas AXI4; a macro KR_CPU_SUPERNOVA escolhe o Supernova.
 // O interconnect (RAM, MMIO da GPU, UART, CLINT) é modelado no testbench C++.
 // Arquivo gerado a partir das portas de nebula_axi_top e krypton_gpu.
+`ifdef KR_CPU_SUPERNOVA
+    `define KR_CPU_PKG supernova_pkg
+    `define KR_CPU_TOP supernova_axi_top
+`else
+    `define KR_CPU_PKG nebula_pkg
+    `define KR_CPU_TOP nebula_axi_top
+`endif
 module alchemist_soc_top
-    import nebula_pkg::*;
+    import `KR_CPU_PKG::*;
 #(
     parameter int NCPU          = 1,
     parameter int GPU_NC        = 2,
@@ -117,7 +125,7 @@ module alchemist_soc_top
     output logic                 m_axi_rready,
     output logic                 irq
 );
-    nebula_axi_top #(.NUM_CORES(NCPU), .TIMER_DIV(100), .PMA_BASE(PMA_BASE), .PMA_SIZE(PMA_SIZE),
+    `KR_CPU_TOP #(.NUM_CORES(NCPU), .TIMER_DIV(100), .PMA_BASE(PMA_BASE), .PMA_SIZE(PMA_SIZE),
                      .PMA_ATTR(PMA_ATTR)) u_cpu (.*);
     krypton_gpu #(.NC(GPU_NC), .NW(GPU_NW), .NT(GPU_NT), .AXI_DW(GPU_AXI_DW),
                   .AXI_ID_W(GPU_AXI_ID_W)) u_gpu (.*);
@@ -127,10 +135,12 @@ module alchemist_soc_top
     always_ff @(posedge clk) begin
         dbg_cyc <= dbg_cyc + 1;
         if ($test$plusargs("cputrace") && 1) begin
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < $bits(u_cpu.u_cluster.g_core[0].u_core.trace_valid); i++)
                 if (u_cpu.u_cluster.g_core[0].u_core.trace_valid[i])
-                    $display("[%0d] CPU pc=%h instr=%h", dbg_cyc, u_cpu.u_cluster.g_core[0].u_core.trace_pc[i],
-                             u_cpu.u_cluster.g_core[0].u_core.trace_instr[i]);
+                    $display("[%0d] CPU pc=%h instr=%h rd=%b%b:%0d %h", dbg_cyc, u_cpu.u_cluster.g_core[0].u_core.trace_pc[i],
+                             u_cpu.u_cluster.g_core[0].u_core.trace_instr[i], u_cpu.u_cluster.g_core[0].u_core.trace_rd_en[i],
+                             u_cpu.u_cluster.g_core[0].u_core.trace_rd_fp[i], u_cpu.u_cluster.g_core[0].u_core.trace_rd[i],
+                             u_cpu.u_cluster.g_core[0].u_core.trace_rd_val[i]);
             if (u_cpu.u_cluster.g_core[0].u_core.trace_trap)
                 $display("[%0d] CPU TRAP causa=%0d epc=%h", dbg_cyc, u_cpu.u_cluster.g_core[0].u_core.trace_trap_cause,
                          u_cpu.u_cluster.g_core[0].u_core.trace_trap_epc);

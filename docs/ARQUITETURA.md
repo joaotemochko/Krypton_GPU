@@ -105,7 +105,7 @@ Extensões Krypton (`sw/include/kr.h`):
 | `KR.ROPD rs1, rs2, fz` | custom-1, f3=2 | ROP com profundidade do shader |
 
 Valor de `KR.FRAG`: `[31]` fim, `[30]` válido, `[29]` cobre/escrever, `[28]`
-dono do pixel, `[27:14]` y, `[13:0]` x. Sem fragmentos disponíveis, a
+dono do pixel, `[27:26]` senha de ordem do pixel, `[25:13]` y, `[12:0]` x. Sem fragmentos disponíveis, a
 instrução é cancelada e refeita (replay), o que libera a SFU para os
 `KR.ROP` de outros warps.
 

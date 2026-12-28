@@ -10,8 +10,9 @@ RVT       ?= $(abspath $(ROOT)/../Nebula_Core/build/riscv-tests)
 TOUT      := $(ROOT)/build/rvtests
 
 SRCS := $(ROOT)/hw/pkg/krypton_pkg.sv $(ROOT)/hw/pkg/krypton_fp_pkg.sv \
-        $(ROOT)/hw/core/krypton_fdivsqrt.sv $(ROOT)/hw/mem/krypton_l1cache.sv \
-        $(ROOT)/hw/core/krypton_lsu.sv $(ROOT)/hw/core/krypton_core.sv core_tb_top.sv
+        $(ROOT)/hw/mem/krypton_ram.sv $(ROOT)/hw/core/krypton_fma_pipe.sv $(ROOT)/hw/core/krypton_fpu_lane.sv \
+        $(ROOT)/hw/core/krypton_fdivsqrt.sv $(ROOT)/hw/mem/krypton_icache.sv \
+        $(ROOT)/hw/core/krypton_int_lane.sv $(ROOT)/hw/core/krypton_lsu.sv $(ROOT)/hw/core/krypton_core.sv core_tb_top.sv
 
 VFLAGS := --cc --exe --build -j 16 -O3 --x-assign fast --x-initial fast -Wno-fatal -Wno-WIDTH \
           -Wno-UNUSED -Wno-UNOPTFLAT -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-CASEINCOMPLETE \
@@ -23,20 +24,21 @@ SIM := $(OUT)/Vcore_tb_top
 all: $(SIM)
 
 $(SIM): $(SRCS) core_tb.cpp ../common/kr_mem.h
+	@mkdir -p $(OUT)
 	$(VERILATOR) $(VFLAGS) --Mdir $(OUT) $(SRCS) $(abspath core_tb.cpp)
 
 # ---------------- riscv-tests ----------------
 UI := simple add addi and andi auipc beq bge bgeu blt bltu bne jal jalr lb lbu lh lhu lui lw \
       or ori sb sh sll slli slt slti sltiu sltu sra srai srl srli sub sw xor xori ld_st st_ld
 UM := mul mulh mulhsu mulhu div divu rem remu
-UA := amoadd_w amoand_w amomax_w amomaxu_w amomin_w amominu_w amoor_w amoswap_w amoxor_w
+UA := amoadd_w amoand_w amomax_w amomaxu_w amomin_w amominu_w amoor_w amoswap_w amoxor_w lrsc
 UF := fadd fclass fcmp fcvt fcvt_w fdiv fmadd fmin ldst move recoding
 TESTS := $(addprefix rv32ui-,$(UI)) $(addprefix rv32um-,$(UM)) $(addprefix rv32ua-,$(UA)) $(addprefix rv32uf-,$(UF))
 ELFS  := $(addprefix $(TOUT)/,$(addsuffix .elf,$(TESTS)))
 
 $(TOUT)/test_macros.h: $(RVT)/isa/macros/scalar/test_macros.h
 	mkdir -p $(TOUT)
-	sed '/bne a1, a2, fail/d' $< > $@     # a GPU não acumula fflags
+	cp $< $@
 
 $(TOUT)/%.elf: $(TOUT)/test_macros.h
 	$(CC) -march=rv32imaf_zicsr -mabi=ilp32f -static -nostdlib -nostartfiles \
@@ -45,18 +47,19 @@ $(TOUT)/%.elf: $(TOUT)/test_macros.h
 
 rvtests: $(ELFS)
 
+# um processo por teste, em paralelo; o log de cada um fica em $(TOUT)
 isa: $(SIM) rvtests
-	@pass=0; fail=0; for t in $(TESTS); do \
-	  case $$t in rv32ua-*) cfg="1 1";; rv32ui-s*|rv32ui-ld_st|rv32ui-st_ld|rv32uf-ldst) cfg="1 $(NT)";; *) cfg="$(NW) $(NT)";; esac; \
-	  if $(SIM) $(TOUT)/$$t.elf $$cfg > $(TOUT)/$$t.log 2>&1; then pass=$$((pass+1)); \
-	  else fail=$$((fail+1)); echo "FALHOU: $$t"; tail -3 $(TOUT)/$$t.log; fi; done; \
-	  echo "riscv-tests NW=$(NW) NT=$(NT): $$pass passaram, $$fail falharam"; test $$fail -eq 0
+	@printf '%s\n' $(TESTS) | xargs -P 8 -I{} sh -c ' \
+	  case {} in rv32ua-*) cfg="1 1";; rv32ui-s*|rv32ui-ld_st|rv32ui-st_ld|rv32uf-ldst) cfg="1 $(NT)";; *) cfg="$(NW) $(NT)";; esac; \
+	  L=$(OUT)/{}.log; if $(SIM) $(TOUT)/{}.elf $$cfg > $$L 2>&1; then echo ok; else echo "FALHOU: {}: $$(tail -1 $$L)"; fi' > $(OUT)/isa.res; \
+	grep FALHOU $(OUT)/isa.res; pass=$$(grep -c '^ok' $(OUT)/isa.res); \
+	echo "riscv-tests NW=$(NW) NT=$(NT): $$pass de $(words $(TESTS)) passaram"; test $$pass -eq $(words $(TESTS))
 
 .PHONY: all rvtests isa
 
 # ---------------- kernels SIMT em C ----------------
 KCFLAGS := -march=rv32imaf_zicsr -mabi=ilp32f -O2 -ffp-contract=off \
-           -fno-math-errno -fno-reorder-blocks-and-partition -I$(ROOT)/sw/include
+           -fno-math-errno -freorder-blocks-algorithm=simple -fno-reorder-blocks-and-partition -I$(ROOT)/sw/include
 KLDFLAGS := -static -nostdlib -nostartfiles -Wl,--no-relax -T $(ROOT)/sw/lib/kernel.ld
 KOUT := $(ROOT)/build/kernels
 

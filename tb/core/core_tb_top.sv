@@ -72,10 +72,10 @@ module core_tb_top
         .tex_req_op(), .tex_req_u(), .tex_req_v(), .tex_req_desc(),
         .tex_rsp_valid(1'b0), .tex_rsp_ready(), .tex_rsp_w('0), .tex_rsp_rd('0),
         .tex_rsp_mask('0), .tex_rsp_data('0),
-        .frag_req_valid(), .frag_req_mask(), .frag_req_ready(1'b0), .frag_pos('0),
+        .frag_req_valid(), .frag_req_w(), .frag_req_mask(), .frag_req_ready(1'b0), .frag_avail(1'b0), .frag_pos('0),
         .frag_l1('0), .frag_l2('0), .frag_z('0), .frag_tri('0),
-        .rop_valid(), .rop_ready(1'b0), .rop_mask(), .rop_pos(), .rop_color(), .rop_depth(),
-        .rop_has_depth(),
+        .rop_valid(), .rop_w(), .rop_pend('0), .rop_mask(), .rop_pos(), .rop_color(), .rop_depth(),
+        
         .err_valid(err_valid), .err_pc(err_pc), .err_instr(err_instr), .err_w(), .err_clear(1'b0),
         .perf_instrs(perf_instrs), .perf_active_cycles(perf_cycles), .perf_ic_miss(), .perf_dc_miss()
     );

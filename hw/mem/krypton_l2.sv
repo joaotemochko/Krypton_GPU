@@ -63,18 +63,24 @@ module krypton_l2
     logic [PW-1:0]     b_last [NB];
     logic [NP-1:0]     gnt [NB];
 
+    // Round-robin: o primeiro pedido depois do último atendido. Primeiro escolhe (one-hot), depois
+    // seleciona o dado com AND-OR: o pacote largo passa por um único nível de seleção.
     always_comb begin
         req_ready = '0;
         for (int b = 0; b < NB; b++) begin
-            b_req_valid[b] = 1'b0; b_req[b] = '0; b_port[b] = '0; gnt[b] = '0;
-            for (int i = 1; i <= NP; i++) begin
-                int p;
-                p = (int'(b_last[b]) + i) % NP;
-                if (!b_req_valid[b] && req_valid[p] && bank_of(req[p].addr) == b) begin
-                    b_req_valid[b] = 1'b1; b_req[b] = req[p]; b_port[b] = PW'(p); gnt[b][p] = 1'b1;
-                end
+            logic [NP-1:0] rq, hi;
+            for (int p = 0; p < NP; p++) begin
+                rq[p] = req_valid[p] && bank_of(req[p].addr) == b;
+                hi[p] = rq[p] && PW'(p) > b_last[b];
             end
-            for (int p = 0; p < NP; p++) if (gnt[b][p] && b_req_ready[b]) req_ready[p] = 1'b1;
+            gnt[b] = (hi != '0) ? hi & (~hi + 1'b1) : rq & (~rq + 1'b1);
+            b_req_valid[b] = |rq;
+            b_req[b] = '0; b_port[b] = '0;
+            for (int p = 0; p < NP; p++) begin
+                b_req[b]  = b_req[b]  | (req[p] & {$bits(mreq_t){gnt[b][p]}});
+                b_port[b] = b_port[b] | (PW'(p) & {PW{gnt[b][p]}});
+            end
+            if (b_req_ready[b]) req_ready = req_ready | gnt[b];
         end
     end
 
@@ -87,14 +93,16 @@ module krypton_l2
     always_comb begin
         b_rsp_ready = '0;
         for (int p = 0; p < NP; p++) begin
-            rsp_valid[p] = 1'b0; rsp[p] = '0;
-            for (int i = 1; i <= NB; i++) begin
-                int b;
-                b = (int'(p_last[p]) + i) % NB;
-                if (!rsp_valid[p] && b_rsp_valid[b] && int'(b_rsp_port[b]) == p) begin
-                    rsp_valid[p] = 1'b1; rsp[p] = b_rsp[b]; b_rsp_ready[b] = 1'b1;
-                end
+            logic [NB-1:0] rq, hi, g;
+            for (int b = 0; b < NB; b++) begin
+                rq[b] = b_rsp_valid[b] && b_rsp_port[b] == PW'(p);
+                hi[b] = rq[b] && BW'(b) > p_last[p];
             end
+            g = (hi != '0) ? hi & (~hi + 1'b1) : rq & (~rq + 1'b1);
+            rsp_valid[p] = |rq;
+            rsp[p] = '0;
+            for (int b = 0; b < NB; b++) rsp[p] = rsp[p] | (b_rsp[b] & {$bits(mrsp_t){g[b]}});
+            b_rsp_ready = b_rsp_ready | g;
         end
     end
 

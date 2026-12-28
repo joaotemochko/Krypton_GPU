@@ -1,9 +1,12 @@
 /*
- * Demonstração do Alchemist RV SoC: o núcleo Nebula (RV64) controla a GPU Krypton.
+ * Demonstração do Alchemist RV SoC: a CPU RV64 (Nebula ou Supernova) controla a GPU Krypton.
  * Envia um vecadd e um histograma com atômicas, espera pela IRQ e confere os resultados.
  */
 #include <stdint.h>
 #include "krypton_drv.h"
+#ifndef KR_CPU_NAME
+#define KR_CPU_NAME "CPU"
+#endif
 
 #pragma GCC optimize("no-tree-loop-distribute-patterns")
 
@@ -22,7 +25,7 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 void soc_exit(int code) { *FINISHER = code ? (0x3333u | ((uint32_t)code << 16)) : 0x5555u; for (;;) ; }
 
 void soc_trap(uint64_t cause, uint64_t epc, uint64_t tval) {
-    puts_("\r\n[Nebula] TRAP mcause="); puth((uint32_t)cause); puts_(" mepc="); puth((uint32_t)epc);
+    puts_("\r\n[CPU] TRAP mcause="); puth((uint32_t)cause); puts_(" mepc="); puth((uint32_t)epc);
     puts_(" mtval="); puth((uint32_t)tval); puts_("\r\n");
     soc_exit(9);
 }
@@ -34,10 +37,10 @@ void soc_trap(uint64_t cause, uint64_t epc, uint64_t tval) {
 int main(void) {
     kr_dev_t gpu;
     int errors = 0;
-    puts_("\r\n[Nebula] Alchemist RV SoC: Nebula RV64 + GPU Krypton\r\n");
-    if (kr_init(&gpu, 0x00100000, 4096, 0x00180000)) { puts_("[Nebula] GPU não encontrada\r\n"); soc_exit(2); }
+    puts_("\r\n[CPU] Alchemist RV SoC: " KR_CPU_NAME " RV64 + GPU Krypton\r\n");
+    if (kr_init(&gpu, 0x00100000, 4096, 0x00180000)) { puts_("[CPU] GPU não encontrada\r\n"); soc_exit(2); }
     uint32_t cfg = kr_rd(KR_REG_CONFIG);
-    puts_("[Nebula] Krypton: "); putu(cfg & 255); puts_(" núcleos x "); putu((cfg >> 8) & 255);
+    puts_("[CPU] Krypton: "); putu(cfg & 255); puts_(" núcleos x "); putu((cfg >> 8) & 255);
     puts_(" warps x "); putu((cfg >> 16) & 255); puts_(" threads\r\n");
     uint32_t maxg = ((cfg >> 8) & 255) * ((cfg >> 16) & 255);
 
@@ -63,7 +66,7 @@ int main(void) {
     uint32_t seq = kr_fence(&gpu);
     int r = kr_wait(&gpu, seq);
     uint64_t t1 = rdcycle();
-    if (r) { puts_("[Nebula] erro da GPU, IRQ_STATUS="); puth(-r); puts_("\r\n"); soc_exit(3); }
+    if (r) { puts_("[CPU] erro da GPU, IRQ_STATUS="); puth(-r); puts_("\r\n"); soc_exit(3); }
 
     for (int i = 0; i < N; i++) {
         volatile float m = s * b[i];
@@ -71,9 +74,9 @@ int main(void) {
         if (c[i] != e) { if (errors < 4) { puts_("  vecadd erro em "); putu(i); puts_("\r\n"); } errors++; }
     }
     for (int i = 0; i < 64; i++) if (h[i] != ref[i]) errors++;
-    puts_("[Nebula] vecadd + histograma ("); putu(N); puts_(" elementos) concluídos em ");
+    puts_("[CPU] vecadd + histograma ("); putu(N); puts_(" elementos) concluídos em ");
     putu(t1 - t0); puts_(" ciclos da CPU; GPU executou "); putu(kr_rd(KR_REG_PERF(KR_PERF_INSTRS)));
     puts_(" instruções de warp\r\n");
-    puts_(errors ? "[Nebula] RESULTADO: FALHOU\r\n" : "[Nebula] RESULTADO: OK (resultados conferidos pela CPU)\r\n");
+    puts_(errors ? "[CPU] RESULTADO: FALHOU\r\n" : "[CPU] RESULTADO: OK (resultados conferidos pela CPU)\r\n");
     return errors ? 1 : 0;
 }

@@ -124,7 +124,7 @@ module krypton_gpu
     logic [NC-1:0]        c_err_v;
     logic [31:0]          c_err_pc [NC], c_err_instr [NC];
     logic [WID_W-1:0]     c_err_w  [NC];
-    logic        err_v;
+    logic        err_v, cmd_err;
     logic [31:0] err_pc, err_instr, err_where;
 
     always_comb begin
@@ -172,7 +172,6 @@ module krypton_gpu
     logic                  draw_start, draw_binned, gfx_idle;
     logic [31:0]           draw_args [7];
     logic [31:0]           perf_cmds;
-    logic                  cmd_err;
 
     krypton_cp #(.NC(NC), .NW(NW), .NT(NT)) u_cp (
         .clk(clk), .rst_n(rstn),
@@ -202,7 +201,7 @@ module krypton_gpu
     mrsp_t                l2_rsp [NP];
     gfx_cfg_t             gcfg;
     logic [NC-1:0]        tile_req, tile_gnt;
-    logic [15:0]          tile_id, tile_cnt;
+    logic [15:0]          tile_id, tile_cnt, tile_x, tile_y;
     logic                 tile_none, gfx_overflow;
     logic [NC-1:0]        sm_gfx_idle;
     logic [31:0]          perf_tris, perf_bins;
@@ -211,7 +210,7 @@ module krypton_gpu
         .clk(clk), .rst_n(rstn),
         .draw_start(draw_start), .draw_args(draw_args), .draw_binned(draw_binned),
         .gfx_idle(gfx_idle), .cfg(gcfg),
-        .tile_req(tile_req), .tile_gnt(tile_gnt), .tile_id(tile_id), .tile_cnt(tile_cnt),
+        .tile_req(tile_req), .tile_gnt(tile_gnt), .tile_id(tile_id), .tile_x(tile_x), .tile_y(tile_y), .tile_cnt(tile_cnt),
         .tile_none(tile_none), .sm_idle(sm_gfx_idle),
         .mreq_valid(l2_req_valid_v[NC]), .mreq_ready(l2_req_ready[NC]), .mreq(l2_req[NC]),
         .mrsp_valid(l2_rsp_valid[NC]), .mrsp(l2_rsp[NC]),
@@ -237,7 +236,7 @@ module krypton_gpu
             .launch_ngroups(launch_ngroups), .launch_bar_id(launch_bar_id), .launch_bar_cnt(launch_bar_cnt),
             .warp_busy(warp_busy[c]), .idle(core_idle[c]),
             .gcfg(gcfg), .gfx_active(draw_binned), .tile_req(tile_req[c]), .tile_gnt(tile_gnt[c]),
-            .tile_id(tile_id), .tile_cnt(tile_cnt), .tile_none(tile_none), .gfx_idle(sm_gfx_idle[c]),
+            .tile_id(tile_id), .tile_x(tile_x), .tile_y(tile_y), .tile_cnt(tile_cnt), .tile_none(tile_none), .gfx_idle(sm_gfx_idle[c]),
             .mreq_valid(l2_req_valid_v[c]), .mreq_ready(l2_req_ready[c]), .mreq(l2_req[c]),
             .mrsp_valid(l2_rsp_valid[c]), .mrsp(l2_rsp[c]),
             .err_valid(c_err_v[c]), .err_pc(c_err_pc[c]), .err_instr(c_err_instr[c]), .err_w(c_err_w[c]),

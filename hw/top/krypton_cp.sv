@@ -5,12 +5,15 @@
  * @module krypton_cp
  * @brief Processador de comandos + dispatcher de workgroups.
  *
- *  O driver (nos núcleos RISC-V Nebula) escreve comandos de 32 B num ring buffer
+ *  O driver (nos núcleos RISC-V Nebula/Supernova) escreve comandos de 32 B num ring buffer
  *  na memória e atualiza RB_WPTR. O CP lê e executa os comandos em ordem; cada
  *  comando só começa após o anterior terminar.
  *
  *   w0[7:0] opcode   w0[31:8] flags
- *   0x01 DISPATCH  w1 pc, w2 args, w3 nº de workgroups, w4 threads por workgroup
+ *   0x01 DISPATCH  w1 pc, w2 args, w3 nº de workgroups, w4 threads por workgroup;
+ *                  flag[0] = assíncrono: o comando seguinte não espera este terminar. Uma
+ *                  sequência de DISPATCHs assíncronos roda sobreposta; o primeiro comando
+ *                  que não for DISPATCH, ou o fim de um DISPATCH comum, espera todos.
  *   0x02 DRAW      w1 tri_base, w2 tri_count, w3 rt_desc, w4 fs_pc, w5 fs_args,
  *                  w6 bin_pool, w7 bin_pool_size
  *   0x03 FENCE     w1 endereço, w2 valor; flag[0] = gera IRQ.
@@ -18,7 +21,7 @@
  *                  à CPU e dados novos da CPU visíveis à GPU).
  *   0x04 CACHE     flag[0] flush L2, flag[1] invalida L2, flag[2] invalida L1s
  *
- *  DISPATCH: invalida as L1 e distribui os workgroups (round-robin) entre os
+ *  DISPATCH: invalida as L1 (exceto se sobreposto a um assíncrono) e distribui os workgroups (round-robin) entre os
  *  núcleos com um bloco alinhado de warps livres. Workgroup = W warps (potência
  *  de 2 >= threads/NT); recebe W fatias de memória compartilhada e uma barreira.
  */
@@ -99,10 +102,13 @@ module krypton_cp
     } st_t;
     st_t st;
 
-    logic [255:0]  cmd;
+    logic [255:0]  cmd, cmd2;
+    logic          have2, two;                   // a linha lida trouxe também o comando seguinte
+    logic          async_out;                    // há DISPATCH assíncrono em andamento
     wire  [31:0]   w0 = cmd[31:0];
     wire  [7:0]    opc = w0[7:0];
-    function automatic logic [31:0] cw(input int i); return cmd[i*32 +: 32]; endfunction
+    logic [31:0]   cw [8];                       // palavras do comando
+    always_comb for (int i = 0; i < 8; i++) cw[i] = cmd[i*32 +: 32];
 
     // ---------------- dispatcher ----------------
     logic [31:0]   d_pc, d_args, d_ngroups, d_gsize;
@@ -163,11 +169,11 @@ module krypton_cp
     assign m_rd_valid = (st == S_FETCH);
     assign m_rd_addr  = {rd_ptr_addr[31:6], 6'b0};
     assign m_wr_valid = (st == S_FWR);
-    assign m_wr_addr  = {cw(1)[31:6], 6'b0};
+    assign m_wr_addr  = {cw[1][31:6], 6'b0};
     always_comb begin
         m_wr_data = '0; m_wr_strb = '0;
-        m_wr_data[cw(1)[5:2]*32 +: 32] = cw(2);
-        m_wr_strb[cw(1)[5:2]*4 +: 4]   = 4'hF;
+        m_wr_data[cw[1][5:2]*32 +: 32] = cw[2];
+        m_wr_strb[cw[1][5:2]*4 +: 4]   = 4'hF;
     end
 
     assign busy = (st != S_IDLE) || (rb_rptr != rb_wptr);
@@ -180,49 +186,61 @@ module krypton_cp
             l2_flush <= 1'b0; l2_inval <= 1'b0; l1_inval <= 1'b0;
             fence_irq <= 1'b0; fence_value <= '0; draw_start <= 1'b0;
             d_launching <= 1'b0; d_rr <= '0; perf_cmds <= '0; cmd_err <= 1'b0;
+            have2 <= 1'b0; two <= 1'b0; async_out <= 1'b0;
         end else begin
             fence_irq  <= 1'b0;
             draw_start <= 1'b0;
             if (rb_reset) begin
                 st <= S_IDLE; rb_rptr <= '0;
-                l2_flush <= 1'b0; l1_inval <= 1'b0; d_launching <= 1'b0;
+                l2_flush <= 1'b0; l1_inval <= 1'b0; d_launching <= 1'b0; have2 <= 1'b0; async_out <= 1'b0;
             end else case (st)
-                // cada comando é relido da memória: a CPU pode ter escrito na mesma linha depois
-                S_IDLE: if (rb_rptr != rb_wptr && !halt) st <= S_FETCH;
+                // o segundo comando da linha só vale se já tinha sido publicado quando ela foi lida
+                S_IDLE: if (rb_rptr != rb_wptr && !halt) begin
+                    if (have2) begin cmd <= cmd2; have2 <= 1'b0; st <= S_EXEC; end
+                    else begin
+                        two <= !rd_ptr_addr[5] && ((rb_rptr + 32) & (rb_size - 1)) != rb_wptr;
+                        st  <= S_FETCH;
+                    end
+                end
                 S_FETCH: if (m_rd_ready) st <= S_WAITL;
                 S_WAITL: if (m_rsp_valid) begin
                     cmd  <= m_rsp_data[rd_ptr_addr[5] * 256 +: 256];
+                    cmd2 <= m_rsp_data[511:256]; have2 <= two;
                     st   <= S_EXEC;
                 end
-                S_EXEC: begin
+                S_EXEC: if (async_out && opc != 8'h01) begin
+                    if (all_idle) async_out <= 1'b0;
+                end else begin
                     perf_cmds <= perf_cmds + 1;
                     rb_rptr <= (rb_rptr + 32) & (rb_size - 1);
                     case (opc)
                         8'h01: begin
-                            d_pc <= cw(1); d_args <= cw(2); d_ngroups <= cw(3); d_gsize <= cw(4);
+                            d_pc <= cw[1]; d_args <= cw[2]; d_ngroups <= cw[3]; d_gsize <= cw[4];
                             d_group <= '0;
                             begin
                                 int need, p2;
-                                need = (int'(cw(4)) + NT - 1) / NT;
+                                need = (int'(cw[4]) + NT - 1) / NT;
                                 if (need < 1) need = 1;
                                 if (need > NW) need = NW;
                                 p2 = 1;
-                                while (p2 < need) p2 = p2 * 2;
+                                for (int i = 0; i < WID_W; i++) if (p2 < need) p2 = p2 * 2;
                                 d_need <= (WID_W+1)'(need);
                                 d_wpg  <= (WID_W+1)'(p2);
                             end
-                            if (cw(4) == 0 || cw(4) > NW * NT) begin
+                            if (cw[4] == 0 || cw[4] > NW * NT) begin
                                 cmd_err <= 1'b1;            // workgroup não cabe num núcleo
                                 st <= S_IDLE;
                             end else begin
-                                l1_inval <= 1'b1;
-                                st <= (cw(3) == 0) ? S_IDLE : S_INVAL;
+                                d_gap <= 1'b1; d_launching <= 1'b0;
+                                if (cw[3] == 0) st <= S_IDLE;
+                                else if (async_out) st <= S_DISP;   // sobreposto: as L1 continuam válidas
+                                else begin l1_inval <= 1'b1; st <= S_INVAL; end
                             end
                         end
                         8'h02: begin
-                            for (int i = 0; i < 7; i++) draw_args[i] <= cw(i + 1);
+                            for (int i = 0; i < 7; i++) draw_args[i] <= cw[i + 1];
                             // FS: um warp por "workgroup" em todos os warps de todos os núcleos
-                            d_pc <= cw(4); d_args <= cw(5); d_ngroups <= NC * NW; d_gsize <= NT;
+                            d_pc <= cw[4]; d_args <= cw[5]; d_ngroups <= NC * NW; d_gsize <= NT;
                             d_group <= '0; d_need <= 1; d_wpg <= 1;
                             l1_inval <= 1'b1;
                             st <= S_DRAW_BIN;
@@ -257,13 +275,14 @@ module krypton_cp
                     end else if (d_gap) begin
                         d_gap <= 1'b0;                    // espera os warps aparecerem ocupados
                     end else if (d_group == d_ngroups) begin
-                        st <= S_DRAIN;
+                        if (opc == 8'h01 && w0[8]) begin async_out <= 1'b1; st <= S_IDLE; end
+                        else st <= S_DRAIN;
                     end else if (f_ok) begin
                         d_launching <= 1'b1;
                         d_core <= f_core; d_base <= f_base; d_rr <= f_core; d_j <= '0;
                     end
                 end
-                S_DRAIN: if (all_idle) st <= S_IDLE;
+                S_DRAIN: if (all_idle) begin async_out <= 1'b0; st <= S_IDLE; end
                 S_FLUSH: if (l2_flush_done) begin
                     l2_flush <= 1'b0; l2_inval <= 1'b0;
                     if (opc == 8'h03) st <= S_FWR;
@@ -271,7 +290,7 @@ module krypton_cp
                 end
                 S_FWR: if (m_wr_ready) st <= S_FACK;
                 S_FACK: if (m_wr_ack) begin
-                    fence_value <= cw(2);
+                    fence_value <= cw[2];
                     fence_irq   <= w0[8];
                     st <= S_IDLE;
                 end

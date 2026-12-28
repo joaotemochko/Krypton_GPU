@@ -47,6 +47,7 @@ module krypton_sm
     output logic                  tile_req,
     input  wire                   tile_gnt,
     input  wire  [15:0]           tile_id,
+    input  wire  [15:0]           tile_x, tile_y,
     input  wire  [15:0]           tile_cnt,
     input  wire                   tile_none,
     output logic                  gfx_idle,
@@ -94,7 +95,9 @@ module krypton_sm
     logic [4:0]            tex_req_op;
     logic [NT-1:0][31:0]   tex_req_u, tex_req_v, tex_req_desc, tex_rsp_data;
     // núcleo <-> pixels
-    logic                  frag_req_valid, frag_req_ready, rop_valid, rop_ready, rop_has_depth;
+    logic                  frag_req_valid, frag_req_ready, frag_avail, rop_valid;
+    logic [NW-1:0][NT-1:0] rop_pend;
+    logic [WID_W-1:0]      frag_req_w, rop_w;
     logic [NT-1:0]         frag_req_mask, rop_mask;
     logic [NT-1:0][31:0]   frag_pos, frag_l1, frag_l2, frag_z, frag_tri, rop_pos, rop_color, rop_depth;
     logic                  core_idle, pix_idle, tmu_idle;
@@ -120,10 +123,10 @@ module krypton_sm
         .tex_req_u(tex_req_u), .tex_req_v(tex_req_v), .tex_req_desc(tex_req_desc),
         .tex_rsp_valid(tex_rsp_valid), .tex_rsp_ready(tex_rsp_ready), .tex_rsp_w(tex_rsp_w),
         .tex_rsp_rd(tex_rsp_rd), .tex_rsp_mask(tex_rsp_mask), .tex_rsp_data(tex_rsp_data),
-        .frag_req_valid(frag_req_valid), .frag_req_mask(frag_req_mask), .frag_req_ready(frag_req_ready),
+        .frag_req_valid(frag_req_valid), .frag_req_w(frag_req_w), .frag_req_mask(frag_req_mask), .frag_req_ready(frag_req_ready), .frag_avail(frag_avail),
         .frag_pos(frag_pos), .frag_l1(frag_l1), .frag_l2(frag_l2), .frag_z(frag_z), .frag_tri(frag_tri),
-        .rop_valid(rop_valid), .rop_ready(rop_ready), .rop_mask(rop_mask), .rop_pos(rop_pos),
-        .rop_color(rop_color), .rop_depth(rop_depth), .rop_has_depth(rop_has_depth),
+        .rop_valid(rop_valid), .rop_w(rop_w), .rop_pend(rop_pend), .rop_mask(rop_mask), .rop_pos(rop_pos),
+        .rop_color(rop_color), .rop_depth(rop_depth),
         .err_valid(err_valid), .err_pc(err_pc), .err_instr(err_instr), .err_w(err_w), .err_clear(err_clear),
         .perf_instrs(perf_instrs), .perf_active_cycles(perf_active_cycles),
         .perf_ic_miss(perf_ic_miss), .perf_dc_miss(perf_dc_miss)
@@ -141,15 +144,15 @@ module krypton_sm
         .perf_samples(perf_tex), .idle(tmu_idle)
     );
 
-    krypton_pixel #(.NT(NT), .TILE(TILE)) u_pix (
+    krypton_pixel #(.NT(NT), .NW(NW), .TILE(TILE)) u_pix (
         .clk(clk), .rst_n(rst_n),
         .cfg(gcfg), .active(gfx_active),
-        .tile_req(tile_req), .tile_gnt(tile_gnt), .tile_id(tile_id), .tile_cnt(tile_cnt),
+        .tile_req(tile_req), .tile_gnt(tile_gnt), .tile_id(tile_id), .tile_x(tile_x), .tile_y(tile_y), .tile_cnt(tile_cnt),
         .tile_none(tile_none), .idle(pix_idle),
-        .frag_req_valid(frag_req_valid), .frag_req_mask(frag_req_mask), .frag_req_ready(frag_req_ready),
+        .frag_req_valid(frag_req_valid), .frag_req_w(frag_req_w), .frag_req_mask(frag_req_mask), .frag_req_ready(frag_req_ready), .frag_avail(frag_avail),
         .frag_pos(frag_pos), .frag_l1(frag_l1), .frag_l2(frag_l2), .frag_z(frag_z), .frag_tri(frag_tri),
-        .rop_valid(rop_valid), .rop_ready(rop_ready), .rop_mask(rop_mask), .rop_pos(rop_pos),
-        .rop_color(rop_color), .rop_depth(rop_depth), .rop_has_depth(rop_has_depth),
+        .rop_valid(rop_valid), .rop_w(rop_w), .rop_pend(rop_pend), .rop_mask(rop_mask), .rop_pos(rop_pos),
+        .rop_color(rop_color), .rop_depth(rop_depth),
         .mreq_valid(a_valid[3]), .mreq_ready(a_ready[3]), .mreq(a_req[3]),
         .mrsp_valid(a_rsp_valid[3]), .mrsp(a_rsp[3]),
         .perf_quads(perf_quads), .perf_pixels(perf_pixels)

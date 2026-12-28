@@ -18,8 +18,18 @@ module fp_unit_top
     input  wire         ds_sqrt,
     output logic        ds_busy,
     output logic        ds_done,
-    output logic [31:0] ds_res
+    output logic [31:0] ds_res,
+    output logic [4:0]  ds_flags,
+    // lane em pipeline
+    input  wire         l_valid,
+    input  wire  [4:0]  l_op,
+    output logic [31:0] l_res,
+    output logic [4:0]  l_flags
 );
+    krypton_fpu_lane u_lane (
+        .clk(clk), .rst_n(rst_n), .adv(1'b1), .in_valid(l_valid), .op(l_op), .rm(rm),
+        .a(a), .b(b), .c(c), .res(l_res), .flags(l_flags)
+    );
     always_comb begin
         case (op)
             4'd0:  res = fp_fma(a, b, c, rm);
@@ -39,9 +49,11 @@ module fp_unit_top
     end
 
     logic [0:0][31:0] ds_r;
+    logic [0:0][4:0]  ds_f;
+    assign ds_flags = ds_f[0];
     krypton_fdivsqrt #(.NT(1)) u_ds (
         .clk(clk), .rst_n(rst_n), .start(ds_start), .is_sqrt(ds_sqrt), .rm(rm),
-        .a(a), .b(b), .busy(ds_busy), .done(ds_done), .result(ds_r)
+        .a(a), .b(b), .busy(ds_busy), .done(ds_done), .result(ds_r), .flags(ds_f)
     );
     assign ds_res = ds_r[0];
 endmodule
