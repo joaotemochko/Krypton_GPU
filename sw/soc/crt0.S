@@ -2,6 +2,12 @@
     .section .text.start, "ax"
     .globl _start
 _start:
+    csrr    t0, mhartid            /* o programa roda no hart 0; os outros dormem */
+    beqz    t0, 1f
+    csrw    mie, zero
+0:  wfi
+    j       0b
+1:
     .option push
     .option norelax
     la      gp, __global_pointer$

@@ -7,7 +7,7 @@ testbenches em `tb/`.
 ## 1. Visão geral
 
 ```
-                    AXI4-Lite (regs)        IRQ ──► PLIC/MEIP dos núcleos Nebula
+                    AXI4-Lite (regs)        IRQ ──► PLIC/MEIP da CPU (Nebula/Supernova)
                           │
    ┌──────────────────────┴───────────────────────────────────────────────────┐
    │  krypton_regs ──► krypton_cp (ring buffer, DISPATCH/DRAW/FENCE/CACHE)    │
@@ -30,11 +30,12 @@ Cada **SM** (`krypton_sm`) contém:
 | Bloco | Módulo | Função |
 |---|---|---|
 | Núcleo SIMT | `krypton_core` | NW warps × NT threads, RV32IMAF + extensões Krypton |
-| I$ | `krypton_l1cache` | 16 KB, 2 vias |
-| D$ | `krypton_l1cache` | 16 KB, 4 vias, write-through, índice com hash XOR |
-| LSU | `krypton_lsu` | coalescência por linha, memória compartilhada, pilha entrelaçada |
-| TMU | `krypton_tmu` | filtro bilinear/trilinear, mipmaps, cache de textura de 4 portas |
-| Pixels | `krypton_pixel` | rasterizador, early-Z, interlock, 2 tile buffers, ROP, resolve |
+| Lanes | `krypton_int_lane`, `krypton_fpu_lane`, `krypton_fdivsqrt` | ALU/MUL/DIV, FMA em pipeline (`krypton_fma_pipe`), FDIV/FSQRT |
+| I$ | `krypton_icache` | 16 KB, 2 vias com previsão de via, entrega 2 instruções |
+| LSU + D$ | `krypton_lsu` | D$ de 16 KB, 4 vias, write-through, 8 faltas em voo; coalescência por linha, memória compartilhada, pilha entrelaçada |
+| TMU | `krypton_tmu` | 2 amostras bilineares/ciclo, trilinear, mipmaps, BC1/BC3/565/L8/A8, cache com prefetching |
+| Raster | `krypton_raster` | busca de triângulos, setup, varredura hierárquica, interpolação |
+| Pixels | `krypton_pixel` | early-Z, ordem por senhas, 2 tile buffers, ROP de 4 pixels/ciclo, resolve |
 
 Parâmetros principais (`krypton_gpu`):
 
@@ -50,8 +51,8 @@ Parâmetros principais (`krypton_gpu`):
 
 Desempenho de pico (por ciclo): `NC × NT` lanes FP32 com FMA, ou seja
 2·NC·NT FLOP/ciclo (128 com a configuração padrão; 512 com 8 núcleos × 32
-lanes, o que dá 512 GFLOPS a 1 GHz). Cada núcleo também entrega 1 quad
-rasterizado, 1 amostra bilinear e 1 pixel de ROP por ciclo.
+lanes). Cada núcleo também entrega 2 pixels rasterizados, 2 amostras bilineares e
+4 pixels de ROP por ciclo.
 
 ## 2. Núcleo de shader (SIMT RISC-V)
 
@@ -61,14 +62,17 @@ rasterizado, 1 amostra bilinear e 1 pixel de ROP por ciclo.
    PC do grupo de threads ativo. O warp fica travado até o decode (instruções
    comuns) ou até a resolução (desvios, saltos, `KR.EXIT`, `KR.BAR`,
    `KR.FRAG` e escrita de CSR).
-2. **FETCH**: I$ com acerto em 1 ciclo.
-3. **DECODE**: decodifica para um buffer de 2 entradas por warp.
-4. **ISSUE**: escolhe um warp sem dependências no scoreboard (x0–x31, f0–f31)
-   e lê 3 operandos × NT lanes.
+2. **FETCH**: I$ com acerto em 1 ciclo; até 2 instruções consecutivas se o warp
+   está convergido.
+3. **DECODE**: decodifica para um buffer de 4 entradas por warp.
+4. **ISSUE**: dois escalonadores, um para os warps pares e outro para os ímpares,
+   cada um com seu banco de registradores. Cada um escolhe um warp sem dependências
+   no scoreboard (x0–x31, f0–f31) e lê só os operandos usados das lanes ativas.
 5. **EXEC**: as unidades funcionais são ALU (1 ciclo), MUL (2), DIV iterativo
-   (32), FPU (2: FMA fundido e conversões), FDIV/FSQRT (radix-2, 27/28
-   ciclos), LSU, SFU e TEX.
-6. **WB**: duas portas de escrita no banco de registradores.
+   (32), FPU (5: FMA fundido e conversões), FDIV/FSQRT (2 bits por ciclo), LSU,
+   SFU e TEX. Desvios e eventos da SFU mudam o PC no ciclo seguinte à resolução.
+   Uma unidade não acionada vê operandos zerados.
+6. **WB**: um resultado por ciclo em cada banco de registradores.
 
 ### Divergência: min-PC + pontos de reconvergência
 
@@ -83,13 +87,18 @@ chega a eles fica estacionado até todas as threads vivas do warp chegarem ao
 mesmo PC. Se nenhuma outra thread puder avançar, o grupo estacionado de menor
 PC executa assim mesmo, o que garante progresso. Isso impede que lanes
 divergentes bloqueiem o warp esperando fragmentos enquanto outras lanes do
-mesmo warp seguram pixels do interlock.
+mesmo warp seguram pixels à espera do ROP.
+
+Enquanto o warp está convergido, só um PC por warp é mantido. Os PCs por thread e a
+árvore que acha o menor PC só são usados depois de uma divergência (2 ciclos a mais
+por evento).
 
 ### ISA
 
-RV32IMAF + Zicsr (sem RVC; LR/SC não suportados, as AMOs `.W` sim). O FP é
-IEEE 754 com arredondamento correto nos 5 modos e suporte a subnormais.
-`fflags` é armazenado mas não acumulado.
+RV32IMAF + Zicsr, sem RVC. LR/SC e as AMOs `.W` são executados no L2. O FP é
+IEEE 754 com arredondamento correto nos 5 modos e suporte a subnormais; `fflags`
+acumula por thread e `frm` é do warp. Loads e stores têm de ser alinhados ao seu
+tamanho: os bits baixos do endereço são ignorados.
 
 Extensões Krypton (`sw/include/kr.h`):
 
@@ -123,11 +132,13 @@ por lane após `KR.FRAG`: baricêntricas l1/l2, z e o ponteiro do triângulo.
 
 ## 3. Hierarquia de memória
 
-- **L1 D$**: write-through. Aloca em store só quando o store cobre a linha
-  inteira (pilha de um warp). Uma falta por vez. AMOs são executadas no L2.
+- **L1 D$** (na LSU): write-through, não bloqueante, com 8 faltas em voo. Aloca em
+  store só quando o store cobre a linha inteira (pilha de um warp). Cada warp tem um
+  contexto; as lanes são agrupadas por linha (1 grupo por ciclo). AMOs são executadas
+  no L2.
 - **L2**: crossbar NP→NB, bancos write-back/write-allocate e **não-bloqueantes**
   (8 MSHRs por banco, replay por ordem de idade, o que preserva a ordem por
-  endereço). Escrita de linha inteira aloca sem buscar. Há proteção de hazard
+  endereço). Dois estágios: etiquetas, depois dados. Escrita de linha inteira aloca sem buscar. Há proteção de hazard
   leitura-após-write-back, e flush/invalidação por comando.
 - **GMMU**: tabelas Sv39 (mesmo formato de PTE do Linux nos núcleos Nebula),
   páginas de 4 KB e superpáginas de 2 MB/1 GB, TLB totalmente associativa de
@@ -139,9 +150,9 @@ por lane após `KR.FRAG`: baricêntricas l1/l2, z e o ponteiro do triângulo.
 ## 4. Pipeline gráfico (TBDR)
 
 ```
- DISPATCH g_vs      vértices  ──► clip space + atributos
- DISPATCH g_setup   triângulos ──► recorte near, viewport, ponto fixo 24.8,
-                                   culling, registros kr_tri_t (ordem preservada)
+ DISPATCH g_vs      vértices  ──► posição na tela (24.8) + atributos
+ DISPATCH g_setup   triângulos ──► culling, recorte (near e banda de guarda),
+                                   registros kr_tri_t (ordem preservada; o recorte encadeia extras)
  DRAW               binner (HW) ──► listas por tile
                     por SM: tile ──► raster ──► early-Z ──► fila de quads
                             KR.FRAG ──► FS (C) ──► KR.TEX ──► KR.ROP
@@ -149,14 +160,15 @@ por lane após `KR.FRAG`: baricêntricas l1/l2, z e o ponteiro do triângulo.
 ```
 
 - **Binner** (`krypton_gfx`): anexa cada triângulo, em ordem, às listas dos
-  tiles do seu retângulo envolvente. As listas são cadeias de chunks de 64 B,
+  tiles do seu retângulo envolvente que alguma aresta deixa cobrir. As listas são cadeias de chunks de 64 B,
   e o contador e o chunk corrente de cada tile ficam on-chip.
 - **Rasterizador**: equações de aresta em ponto fixo 24.8 com regra top-left,
-  1 quad 2×2 por ciclo. Baricêntricas lineares e Z em FP32 (int64→float, mul,
+  rejeição de blocos 8×8, faixas de 8×2 pixels por ciclo e interpolação de 2 pixels
+  por ciclo. Baricêntricas lineares e Z em FP32 (int64→float, mul,
   FMA).
-- **Interlock por pixel**: um quad só é emitido se nenhum de seus pixels tiver
-  fragmento em voo. Isso garante a ordem das primitivas por pixel (blending e
-  Z) com vários warps.
+- **Ordem por pixel**: cada fragmento recebe uma senha do seu pixel. Até 3 fragmentos
+  do mesmo pixel são sombreados ao mesmo tempo, e o ROP os aplica na ordem das senhas
+  (ordem das primitivas para blending e Z).
 - **Early-Z** no tile buffer. Quads totalmente ocultos não são sombreados.
 - **Estado do ROP por triângulo** (função e escrita de Z, blending com 10
   fatores, late-Z para shaders com `discard`), então vários draws com estados
@@ -164,8 +176,9 @@ por lane após `KR.FRAG`: baricêntricas l1/l2, z e o ponteiro do triângulo.
 - **Tile buffers**: 2 por SM (um rasteriza enquanto o outro drena e grava),
   RGBA8 + Z float, fast-clear por bit.
 - **Texturas bindless**: o descritor de 64 B fica em memória, então cada draw
-  usa as suas. Formato RGBA8, wrap repeat/clamp/mirror, mipmap mais próximo
-  ou trilinear.
+  usa as suas. RGBA8 (linear ou em blocos 4×4), RGB565, L8, A8, BC1 e BC3; wrap
+  repeat/clamp/mirror; mipmap mais próximo ou trilinear. A cache guarda os blocos
+  comprimidos.
 
 Formatos (`sw/include/krypton_hw.h`): `kr_tri_t` (64 B), `kr_rt_t` (render
 target) e `kr_tex_t` (textura).
@@ -198,15 +211,16 @@ target) e `kr_tex_t` (textura).
 | `FENCE` 0x03 | endereço, valor; flag IRQ. Faz flush + invalidação do L2 antes |
 | `CACHE` 0x04 | flush L2, invalida L2, invalida L1s |
 
-Os comandos executam em ordem. `DISPATCH` e `DRAW` invalidam as L1 no início.
+Os comandos executam em ordem; com `KR_DISPATCH_ASYNC`, o próximo `DISPATCH` não espera
+o anterior. `DISPATCH` e `DRAW` invalidam as L1 no início.
 Um workgroup que não cabe num núcleo gera o erro "comando inválido".
 
 ### Integração no Alchemist RV SoC
 
-`tb/soc/alchemist_soc_top.sv` instancia o cluster Nebula (`nebula_axi_top`) e
-a Krypton lado a lado. O mapa usado na co-simulação é:
+`tb/soc/alchemist_soc_top.sv` instancia o cluster da CPU (`nebula_axi_top` ou
+`supernova_axi_top`) e a Krypton lado a lado. O mapa usado na co-simulação é:
 
-| Região | Endereço | Atributo (PMA do Nebula) |
+| Região | Endereço | Atributo (PMA da CPU) |
 |---|---|---|
 | RAM da CPU | 0x8000_0000 | cacheável |
 | Registradores da GPU | 0x1100_0000 (4 KB) | IO |
@@ -216,3 +230,23 @@ a Krypton lado a lado. O mapa usado na co-simulação é:
 O driver bare-metal (`sw/soc/krypton_drv.h`) inicializa a GPU, escreve
 comandos no ring, toca o doorbell, dorme em `WFI` até a IRQ e confere o
 fence.
+
+Sobre ele, `sw/soc/krypton_gfx.h` oferece uma API gráfica mínima (`krg_begin`,
+`krg_draw`, `krg_end`) com 2 quadros em voo. Só o hart 0 roda o programa.
+
+## 6. Síntese e consumo
+
+`syn/flow.py` sintetiza cada módulo em separado (sv2v + Yosys, Nangate45) e guarda os
+resultados em `build/syn`:
+
+- `synth`: área, flip-flops e clock gates. As memórias de `krypton_ram.sv` viram macros
+  (`KRAM_`, `KRF_`, `KRW_`) com área, tempo e energia de `sram_model()`.
+- `timing`: caminhos críticos por bloco no OpenSTA, com o modelo de carga de fios da
+  biblioteca. Entradas e saídas entre blocos de topo não são restringidas.
+- `power`: aplica a atividade de `syn/atividade.sh` aos registradores, às saídas das
+  memórias e às entradas de cada bloco. Requer OpenSTA 3 (a versão 2.3 ignora a
+  atividade dos pinos internos). Memórias: acessos medidos × energia por acesso.
+
+Regras do RTL para a síntese: arrays grandes sempre por `krypton_ram_1r1w`,
+`krypton_rf_3r1w` ou `krypton_rf_1w`; estado com escrita por elemento agrupado em
+linhas que compartilhem um clock gate (ver `krypton_tile_tags`).

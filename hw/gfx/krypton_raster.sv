@@ -7,9 +7,9 @@
  *        e interpolação de baricêntricas e Z.
  *
  *   BUSCA     percorre a lista do tile com até 4 leituras de triângulo em voo.
- *   SETUP     equações de aresta exatas (24.8, regra top-left) em 6 ciclos com 4
+ *   SETUP     equações de aresta exatas (24.8, regra top-left) em 7 ciclos com 4
  *             multiplicadores 25x25, em paralelo com a varredura do anterior.
- *   VARREDURA linhas de 4 blocos 8x8 por ciclo com rejeição trivial; dentro de um
+ *   VARREDURA linhas de 4 blocos 8x8 (2 ciclos) com rejeição trivial; dentro de um
  *             bloco, faixas de 8x2 pixels por ciclo. Regiões vazias custam no
  *             máximo 1 ciclo por faixa.
  *   INTERP    2 pixels por ciclo: l1, l2 = E/área e z = z0 + l1*dz1 + l2*dz2 (FP32,
